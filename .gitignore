@@ -31,3 +31,10 @@ _gz_*.png
 _cand*.png
 _glyphs_*.png
 wdh-update-guard.txt
+# 编译产物 / Python 缓存
+__pycache__/
+*.pyc
+build-out.txt
+
+# 浏览器扩展打包私钥（绝不入库）
+extension/pack/key.pem

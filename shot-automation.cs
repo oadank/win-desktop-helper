@@ -185,10 +185,28 @@ partial class ShotService
         Thread.Sleep(250);
         IntPtr nowFg = GetForegroundWindow();
         bool front = nowFg == h;
+        // 2026-10-22 P1-5 (Edge 实战): activated:true,foreground:true 但窗口实际没到前台, 出现过 2 次。
+        // 复核不符时重试一次 (ALT 解前台锁 + SetForegroundWindow), 结果如实报, 不再让假 activated 出门。
+        bool retried = false;
+        if (!front)
+        {
+            retried = true;
+            keybd_event(0x12, 0, 0, UIntPtr.Zero);
+            ok = SetForegroundWindow(h);
+            keybd_event(0x12, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            Thread.Sleep(200);
+            nowFg = GetForegroundWindow();
+            front = nowFg == h;
+            if (front) via += "+retry";
+            Log("win activate retry: h=" + h + " ok=" + ok + " front=" + front);
+        }
         string fixStr = fixes.Count > 0 ? ",\"fixes\":[\"" + string.Join("\",\"", fixes.ToArray()) + "\"]" : "";
         string warn = "";
         if (!front)
-            warn = ",\"warn\":\"激活后前台窗口不是它(当前前台 hwnd=" + nowFg.ToInt64() + ") — 这次唤回是假的, 点它会没反应。换 tray_click 走应用自身恢复, 或关掉重开\"";
+            warn = ",\"warn\":\"激活后前台窗口不是它(当前前台 hwnd=" + nowFg.ToInt64() + ", 已重试 1 次仍失败) — 这次唤回是假的, 点它会没反应。换 tray_click 走应用自身恢复, 或关掉重开\"" +
+                   ",\"retried\":true";
+        else if (retried)
+            warn = ",\"retried\":true";
         else if (wasHidden)
             warn = ",\"warn\":\"这个窗口激活前是隐藏态。已清穿透样式+强制重绘, 若仍点不动: 用 tray_click 双击托盘图标让应用自己恢复, 或关闭重开(隐藏态唤回的应用内部状态可能没跟上)\"";
         return "{\"ok\":true,\"activated\":" + (ok ? "true" : "false") + ",\"via\":\"" + via + "\",\"foreground\":" + (front ? "true" : "false") + ",\"wasHidden\":" + (wasHidden ? "true" : "false") + fixStr + warn + "}";
@@ -2035,4 +2053,285 @@ partial class ShotService
         }
     }
 
+    // ==================== 输入效果校验 + input_probe (2026-10-22 P0-1, Edge 同步排障实战教训) ====================
+    // 教训: 合成输入静默失效 1.5 小时, mouse/keyboard 全部返回 ok:true 且落点归属校验正确, 但屏幕零反应。
+    // 根因: "返回 ok" 只证明指令发出去了, 不证明屏幕收到了 — 合成输入链路必须有端到端自检。
+    static string inputProbeVerdict = "unknown";        // alive / dead / degraded / unknown
+    static DateTime inputProbeAt = DateTime.MinValue;
+    static string inputProbeDetail = "";
+    static int inputEffectWarnStreak = 0;               // 连续"发了但没效果"次数 (效果校验成功一次即清零)
+    static DateTime inputEffectLastWarnAt = DateTime.MinValue;
+
+    static Bitmap CaptureRect(Rectangle r)
+    {
+        try
+        {
+            Rectangle vs = VirtualScreen();
+            r.Intersect(vs);
+            if (r.Width <= 0 || r.Height <= 0) return null;
+            Bitmap bmp = new Bitmap(r.Width, r.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(bmp))
+                g.CopyFromScreen(r.X, r.Y, 0, 0, new Size(r.Width, r.Height));
+            return bmp;
+        }
+        catch { return null; }
+    }
+
+    // LockBits 采样比对 (GetPixel 太慢), 返回变化像素占比 0~1; 不可比对返回 -1 (校验缺席, 不判假)
+    static double DiffRatio(Bitmap a, Bitmap b)
+    {
+        if (a == null || b == null || a.Width != b.Width || a.Height != b.Height) return -1;
+        try
+        {
+            Rectangle whole = new Rectangle(0, 0, a.Width, a.Height);
+            System.Drawing.Imaging.BitmapData da = a.LockBits(whole, System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            System.Drawing.Imaging.BitmapData db = b.LockBits(whole, System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try
+            {
+                int bytes = Math.Abs(da.Stride) * a.Height;
+                byte[] ba = new byte[bytes]; byte[] bb = new byte[bytes];
+                System.Runtime.InteropServices.Marshal.Copy(da.Scan0, ba, 0, bytes);
+                System.Runtime.InteropServices.Marshal.Copy(db.Scan0, bb, 0, bytes);
+                int changed = 0, total = 0;
+                for (int y = 0; y < a.Height; y += 3)
+                {
+                    int row = y * da.Stride;
+                    for (int x = 0; x < a.Width; x += 3)
+                    {
+                        int o = row + x * 4; total++;
+                        int diff = Math.Abs(ba[o] - bb[o]) + Math.Abs(ba[o + 1] - bb[o + 1]) + Math.Abs(ba[o + 2] - bb[o + 2]);
+                        if (diff > 24) changed++;
+                    }
+                }
+                return total == 0 ? -1 : (double)changed / total;
+            }
+            finally { a.UnlockBits(da); b.UnlockBits(db); }
+        }
+        catch { return -1; }
+    }
+
+    // 效果校验区域: 前台窗口中央裁剪区 (上限 1200x800); 拿不到前台窗口 → 光标周围 360x360
+    static Rectangle InputCheckRegion()
+    {
+        Rectangle vs = VirtualScreen();
+        IntPtr fg = GetForegroundWindow();
+        RECT rc;
+        if (fg != IntPtr.Zero && IsWindowVisible(fg) && GetWindowRect(fg, out rc))
+        {
+            Rectangle r = new Rectangle(rc.Left, rc.Top, rc.Right - rc.Left, rc.Bottom - rc.Top);
+            if (r.Width > 60 && r.Height > 60)
+            {
+                int cw = Math.Min(1200, r.Width), ch = Math.Min(800, r.Height);
+                r = new Rectangle(r.X + (r.Width - cw) / 2, r.Y + (r.Height - ch) / 2, cw, ch);
+                r.Intersect(vs);
+                return r;
+            }
+        }
+        POINT p; GetCursorPos(out p);
+        Rectangle cr = new Rectangle(p.x - 180, p.y - 180, 360, 360);
+        cr.Intersect(vs);
+        return cr;
+    }
+
+    // 动作后 waitMs 毫秒比对屏幕: 变化 <0.3% → warning:"input_sent_but_no_effect"。
+    // 返回带前导逗号的 JSON 片段, 直接拼进响应体; 校验不可用返回 "" (不阻塞正常返回)。
+    static string EffectCheckJson(Bitmap before, Rectangle region, int waitMs)
+    {
+        if (before == null) return "";
+        try
+        {
+            Thread.Sleep(waitMs);
+            using (Bitmap after = CaptureRect(region))
+            {
+                double dr = DiffRatio(before, after);
+                if (dr < 0) return "";
+                if (dr < 0.003)
+                {
+                    inputEffectWarnStreak++;
+                    inputEffectLastWarnAt = DateTime.Now;
+                    Log("[input-effect] NO EFFECT ratio=" + dr.ToString("F4") + " streak=" + inputEffectWarnStreak);
+                    return ",\"effect\":{\"changed\":" + dr.ToString("F4") + ",\"warning\":\"input_sent_but_no_effect\",\"hint\":\"合成输入可能静默失效(本机 2026-10-22 踩过 1.5h): 立即跑 input_probe 自检确认输入链路死活; 若确认失效改用键盘流/UIA 路径\"}";
+                }
+                inputEffectWarnStreak = 0;
+                return ",\"effect\":{\"changed\":" + dr.ToString("F4") + "}";
+            }
+        }
+        catch { return ""; }
+        finally { try { before.Dispose(); } catch { } }
+    }
+
+    // 光标周围小区域捕获 (click 用)
+    static Rectangle CursorRegion(int half)
+    {
+        POINT p; GetCursorPos(out p);
+        Rectangle r = new Rectangle(p.x - half, p.y - half, half * 2, half * 2);
+        r.Intersect(VirtualScreen());
+        return r;
+    }
+
+    // 窗口类辅助信号 (2026-10-22 实测: 本机 Win11 开始菜单不在 EnumWindows 可见列表, 只能当 bonus)
+    static IntPtr FindStartMenuWindow()
+    {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr h, IntPtr lp)
+        {
+            if (!IsWindowVisible(h)) return true;
+            var sbC = new StringBuilder(128);
+            if (GetClassNameW(h, sbC, 128) <= 0) return true;
+            string cls = sbC.ToString();
+            if (cls == "XamlExplorerHostIslandWindow") { found = h; return false; }
+            if (cls == "Windows.UI.Core.CoreWindow")
+            {
+                string t = WindowTitle(h);
+                if (t.IndexOf("开始", StringComparison.Ordinal) >= 0 || t.IndexOf("Start", StringComparison.OrdinalIgnoreCase) >= 0)
+                { found = h; return false; }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    // ---- input_probe: 触发开始菜单 → 截屏对比判定是否弹出, 10 秒内给输入链路死活结论 ----
+    // 2026-10-22 实测: 本机 Win11 开始菜单窗口不在 EnumWindows 可见列表 (类名检测不可靠) → 以截屏 diff 为准,
+    // 窗口检测只作辅助信号。开始菜单弹出区 = 主屏左下 (720x900)。
+    static string InputProbe()
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        string method = "uia_start_button";
+        try
+        {
+            // 0) 开始菜单若已开着先 Esc 收掉, 再取干净基线
+            KeyEvent(0x1B, 0, 0); KeyEvent(0x1B, 0, KEYEVENTF_KEYUP);
+            Thread.Sleep(500);
+            Rectangle vs = Screen.PrimaryScreen.Bounds;
+            Rectangle menuR = new Rectangle(vs.X, vs.Bottom - 900, 760, 900);
+            menuR.Intersect(vs);
+            Bitmap before = CaptureRect(menuR);
+            try
+            {
+                bool menuOpen = false;
+                // 1) UIA 定位任务栏「开始」按钮 (找得到就点按钮=测鼠标链路)
+                System.Drawing.Point pt = new System.Drawing.Point(-1, -1);
+                try
+                {
+                    var root = System.Windows.Automation.AutomationElement.RootElement;
+                    var tray = root.FindFirst(System.Windows.Automation.TreeScope.Children,
+                        new System.Windows.Automation.PropertyCondition(System.Windows.Automation.AutomationElement.ClassNameProperty, "Shell_TrayWnd"));
+                    if (tray != null)
+                    {
+                        foreach (var el in WalkLimited(tray, 300))
+                        {
+                            try
+                            {
+                                string n = el.Current.Name ?? "";
+                                if ((n == "开始" || n.Equals("Start", StringComparison.OrdinalIgnoreCase)) &&
+                                    (el.Current.ControlType == System.Windows.Automation.ControlType.Button))
+                                {
+                                    System.Windows.Rect br = el.Current.BoundingRectangle;
+                                    pt = new System.Drawing.Point((int)(br.X + br.Width / 2), (int)(br.Y + br.Height / 2));
+                                    break;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                catch { }
+                string clickEfx = "";
+                if (pt.X < 0)
+                {
+                    method = "winkey_fallback"; // UIA 定位失败 → 退 Win 键 (测键盘链路)
+                    KeyEvent(0x5B, 0, 0); KeyEvent(0x5B, 0, KEYEVENTF_KEYUP);
+                }
+                else
+                {
+                    SetCursorPos(pt.X, pt.Y);
+                    Thread.Sleep(120);
+                    Bitmap cBefore = CaptureRect(CursorRegion(140));
+                    MouseClick("left", 1, 60);
+                    clickEfx = EffectCheckJson(cBefore, CursorRegion(140), 200);
+                }
+                // 2) 轮询 2.4s: 窗口类检测 或 截屏 diff (开始菜单区变化≥4%) 任一命中即弹出
+                for (int i = 0; i < 12 && !menuOpen; i++)
+                {
+                    Thread.Sleep(200);
+                    if (FindStartMenuWindow() != IntPtr.Zero) { menuOpen = true; break; }
+                    using (Bitmap now = CaptureRect(menuR))
+                    {
+                        double dr = DiffRatio(before, now);
+                        if (dr >= 0.04) menuOpen = true;
+                    }
+                }
+                // 3) 收菜单
+                KeyEvent(0x1B, 0, 0); KeyEvent(0x1B, 0, KEYEVENTF_KEYUP);
+                Thread.Sleep(300);
+                // 4) 结论: 弹出=alive; 没弹出但点击有屏幕反应=alive(菜单判定失败, 降级如实报); 全无反应=dead
+                bool clickNoEffect = clickEfx.Contains("input_sent_but_no_effect");
+                inputProbeVerdict = menuOpen ? "alive" : (clickNoEffect && method != "winkey_fallback" ? "dead" : "alive_or_menu_unverified");
+                inputProbeDetail = (method == "uia_start_button" ? "click@" + pt.X + "," + pt.Y : "winkey") +
+                    " menu=" + (menuOpen ? "opened(diff/window)" : "not_detected") +
+                    (clickEfx != "" ? " clickEffect=" + clickEfx.Substring(1, Math.Min(60, clickEfx.Length - 1)) : "");
+                inputProbeAt = DateTime.Now;
+                Log("[input-probe] " + inputProbeVerdict + " " + inputProbeDetail + " " + (int)sw.ElapsedMilliseconds + "ms");
+                string hint = "";
+                if (inputProbeVerdict == "dead")
+                    hint = ",\"hint\":\"输入链路死(点击零效果+菜单未弹): 过去这次 1.5h 自愈原因不明 — 期间别信任何合成输入的 ok:true, 改 UIA/键盘流逐个验证, 或重启服务/重登录会话\"";
+                else if (inputProbeVerdict == "alive_or_menu_unverified")
+                    hint = ",\"hint\":\"输入有屏幕反应但开始菜单弹出判定未命中 — 输入链路大概率是活的; 要坐实可人工看一眼开始菜单\"";
+                return "{\"ok\":true,\"verdict\":\"" + inputProbeVerdict + "\",\"method\":\"" + method + "\",\"menu\":" + (menuOpen ? "true" : "false") + clickEfx +
+                       ",\"elapsedMs\":" + (int)sw.ElapsedMilliseconds + ",\"detail\":\"" + JsonEscape(inputProbeDetail) + "\"" + hint + "}";
+            }
+            finally { try { before.Dispose(); } catch { } }
+        }
+        catch (Exception ex)
+        {
+            inputProbeVerdict = "unknown"; inputProbeAt = DateTime.Now; inputProbeDetail = "probe error: " + ex.Message;
+            return "{\"ok\":false,\"error\":\"" + JsonEscape(ex.GetType().Name + ": " + ex.Message) + "\"}";
+        }
+    }
+
+    // ---- 滚轮 + 失败降级 (2026-10-22 P1-3): 滚了没反应自动补 PgUp/PgDn, 返回真实滚动结论 ----
+    // 调用前提: 光标已就位。返回带前导逗号的 JSON 片段。
+    static string MouseScrollChecked(int d)
+    {
+        Rectangle region = InputCheckRegion();
+        Bitmap before = CaptureRect(region);
+        try
+        {
+            MouseScroll(d);
+            using (Bitmap after = CaptureRect(region))
+            {
+                double dr = DiffRatio(before, after);
+                if (dr >= 0.003)
+                {
+                    inputEffectWarnStreak = 0;
+                    return ",\"method\":\"wheel\",\"scrolled\":true,\"effect\":{\"changed\":" + dr.ToString("F4") + "}";
+                }
+                // 降级: PgDn/PgUp (d<0=向下)
+                ushort vk = d < 0 ? (ushort)0x22 : (ushort)0x21;
+                int n = Math.Min(5, Math.Max(1, Math.Abs(d) / 120));
+                for (int i = 0; i < n; i++)
+                {
+                    KeyEvent(vk, 0, 0); KeyEvent(vk, 0, KEYEVENTF_KEYUP);
+                    Thread.Sleep(130);
+                }
+                Thread.Sleep(350);
+                using (Bitmap after2 = CaptureRect(region))
+                {
+                    double dr2 = DiffRatio(before, after2);
+                    if (dr2 >= 0.003)
+                    {
+                        inputEffectWarnStreak = 0;
+                        Log("[scroll] wheel dead, keys fallback ok pg=" + vk);
+                        return ",\"method\":\"keys_fallback\",\"scrolled\":true,\"effect\":{\"changed\":" + dr2.ToString("F4") + "},\"hint\":\"滚轮在该元素上被吞, 已用 PageUp/PageDn 完成\"";
+                    }
+                    inputEffectWarnStreak++;
+                    inputEffectLastWarnAt = DateTime.Now;
+                    Log("[scroll] NO EFFECT wheel+keys ratio=" + dr2.ToString("F4"));
+                    return ",\"method\":\"wheel+keys_fallback\",\"scrolled\":false,\"effect\":{\"changed\":" + dr2.ToString("F4") + ",\"warning\":\"scroll_no_effect\",\"hint\":\"滚轮和翻页键都没让页面动: 先确认目标窗口是前台且光标落在可滚动区; 也可能是输入链路静默失效(跑 input_probe)\"}";
+                }
+            }
+        }
+        finally { try { before.Dispose(); } catch { } }
+    }
 }

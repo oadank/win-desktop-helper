@@ -357,6 +357,22 @@ public partial class ShotService
         }
     }
 
+    // 2026-10-22 P0-2: 从截图文件名提取帧时间戳 (shot_yyyy-MM-dd_HH-mm-ss-fff) — 调用方据此发现拿到的是旧帧
+    static string FrameTsFrom(string fp)
+    {
+        try
+        {
+            string n = Path.GetFileNameWithoutExtension(fp);
+            if (n.StartsWith("shot_")) n = n.Substring(5);
+            n = n.Replace('_', ' ');
+            DateTime t;
+            if (DateTime.TryParseExact(n, "yyyy-MM-dd HH-mm-ss-fff", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out t))
+                return t.ToString("yyyy-MM-ddTHH:mm:ss.fff");
+        }
+        catch { }
+        return DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss.fff");
+    }
+
     // ---- 坐标轴叠印 (AI 定位专用, 2026-09-17 老大方案) ----
     // 目的: 截图叠加屏幕绝对坐标网格, AI 看图直接读出目标元素坐标, 不用图像处理算 bbox、不用盲估。
     // 关键: 标的是**屏幕绝对坐标**(r.X/r.Y 偏移已加回), 读出的数字可直接喂 mouse_click。
@@ -967,7 +983,9 @@ public partial class ShotService
     // ---- 动: 鼠标 ----
     static void MouseMove(int x, int y) { SetCursorPos(x, y); }
 
-    static void MouseClick(string button, int times)
+    static void MouseClick(string button, int times) { MouseClick(button, times, 30); }
+    // 2026-10-22 P1-4: 真实按下时长(默认 30ms) — 瞬时 down+up 在 Edge 标签/设置行只触发 hover 不触发激活
+    static void MouseClick(string button, int times, int holdMs)
     {
         uint down = MOUSEEVENTF_LEFTDOWN, up = MOUSEEVENTF_LEFTUP;
         if (button == "right") { down = MOUSEEVENTF_RIGHTDOWN; up = MOUSEEVENTF_RIGHTUP; }
@@ -975,6 +993,7 @@ public partial class ShotService
         for (int i = 0; i < times; i++)
         {
             mouse_event(down, 0, 0, 0, UIntPtr.Zero);
+            if (holdMs > 0) System.Threading.Thread.Sleep(holdMs);
             mouse_event(up, 0, 0, 0, UIntPtr.Zero);
         }
     }
@@ -3501,6 +3520,13 @@ public partial class ShotService
                         if (ln.StartsWith("X-WDH-Token:", StringComparison.OrdinalIgnoreCase))
                         { gotTok = ln.Substring("X-WDH-Token:".Length).Trim(); break; }
                 }
+                // 2026-10-22: 兼容 Authorization: Bearer <token>（手机端 MCP 客户端只会发标准头）
+                if (gotTok.Length == 0)
+                {
+                    foreach (string ln in lines)
+                        if (ln.StartsWith("Authorization: Bearer ", StringComparison.OrdinalIgnoreCase))
+                        { gotTok = ln.Substring("Authorization: Bearer ".Length).Trim(); break; }
+                }
                 if (HttpToken.Length == 0 || gotTok != HttpToken) // 🔴 空 token = 加载失败 → fail closed 全拒, 不许空==空放行
                 {
                     byte[] r403 = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unauthorized: need X-WDH-Token header or ?token= (token file: %LOCALAPPDATA%\\\\win-desktop-helper\\\\http-token)\"}");
@@ -3543,10 +3569,40 @@ public partial class ShotService
                            ",\"logPath\":\"" + JsonEscape(LogPath) + "\"" +
                            ",\"uia\":{\"leakedTotal\":" + uiaLeakedTotal + ",\"globalFused\":" + (uiaLeakedTotal >= LEAK_LIMIT_TOTAL ? "true" : "false") +
                            ",\"limitPerProcess\":" + LEAK_LIMIT_PER_PROC + ",\"banned\":\"" + JsonEscape(string.Join(",", new List<string>(UiaBan.Keys).ToArray())) + "\"}" +
+                           // 2026-10-22 P0-1: 输入子系统健康 — agent 动手前先看这个, 输入死了别信任何合成输入的 ok
+                           ",\"input\":{\"probe\":\"" + inputProbeVerdict + "\",\"probeAt\":\"" + (inputProbeAt == DateTime.MinValue ? "" : inputProbeAt.ToString("yyyy-MM-ddTHH:mm:ss")) + "\"" +
+                           ",\"effectWarnStreak\":" + inputEffectWarnStreak +
+                           ",\"lastEffectWarnAt\":\"" + (inputEffectLastWarnAt == DateTime.MinValue ? "" : inputEffectLastWarnAt.ToString("yyyy-MM-ddTHH:mm:ss")) + "\"" +
+                           ",\"detail\":\"" + JsonEscape(inputProbeDetail) + "\"}" +
                            ",\"res\":" + ResourceLedgerJson(false) +
                            "}";
                     // 回收器挂在首次 /health 上启动(省掉一处 Main 改动; /health 必然是 agent 最先打的端点之一)
                     if (resTimer == null) StartResourceGc();
+                }
+                else if (path == "/mcp")
+                {
+                    // 2026-10-22 老大拍板：MCP streamable-HTTP 直接内置（手机等远程 MCP 客户端直连 18800/mcp），
+                    // 不再多挂一个网关服务。无状态实现：POST 进 JSON-RPC 出单个 JSON（协议允许）；
+                    // GET(SSE 服务器推送)不提供 → 405；鉴权走上方统一 token 门（非豁免）。
+                    // 复用 stdio 模式的 McpHandle；skillRead 用进程级静态——各客户端共享"已读手册"状态。
+                    if (parts[0] != "POST")
+                    {
+                        code = 405;
+                        body = "{\"ok\":false,\"error\":\"MCP streamable HTTP: POST JSON-RPC to /mcp; GET/SSE not offered\"}";
+                    }
+                    else if (reqBody.Length == 0)
+                    {
+                        code = 400; body = "{\"ok\":false,\"error\":\"empty body\"}";
+                    }
+                    else
+                    {
+                        try { mcpLastClient = ((System.Net.IPEndPoint)client.Client.RemoteEndPoint).Address.ToString(); } catch { mcpLastClient = "unknown"; }
+                        bool sr = mcpHttpSkillRead;
+                        string mresp = McpHandle(reqBody, ref sr);
+                        if (sr) mcpHttpSkillRead = true;
+                        if (mresp == null) { code = 202; body = ""; }  // notification: 无响应体
+                        else body = mresp;
+                    }
                 }
                 else if (path == "/uia")
                 {
@@ -3892,21 +3948,29 @@ public partial class ShotService
                 else if (path == "/shot")
                 {
                     Rectangle r = VirtualScreen();
-                    bool handled = false; // window 模式走 PrintWindow 专用路径
+                    bool handled = false;
                     if (q.ContainsKey("window"))
                     {
                         IntPtr h = FindWindowByTitle(q["window"]);
                         if (h == IntPtr.Zero) { code = 404; body = "{\"ok\":false,\"error\":\"window not found\"}"; }
                         else
                         {
-                            string fp = DoShotWindow(h); // PrintWindow 拍硬件层, 黑图回退桌面拷贝
+                            // 2026-10-22 P0-2 (Edge 实战): PrintWindow 连续回旧帧误导诊断 → 默认改"全屏截+窗口 rect 裁剪"
+                            // (CopyFromScreen 永远是当前帧); PrintWindow 降为备选 pw=1 (窗口被遮挡时才需要, 能拍被盖住的画面)
+                            RECT rc; GetWindowRect(h, out rc);
+                            Rectangle wr = new Rectangle(rc.Left, rc.Top, rc.Right - rc.Left, rc.Bottom - rc.Top);
+                            bool viaPw = q.ContainsKey("pw") && q["pw"] == "1";
+                            string fp = viaPw ? DoShotWindow(h) : (wr.Width > 0 && wr.Height > 0 ? DoShot(wr) : DoShotWindow(h));
                             if (fp == null) { code = 500; body = "{\"ok\":false,\"error\":\"window rect invalid\"}"; }
                             else
                             {
                                 Interlocked.Increment(ref ShotCount);
-                                body = "{\"ok\":true,\"file\":\"" + JsonEscape(fp) + "\",\"url\":\"http://127.0.0.1:" + PORT + "/img/" + Uri.EscapeDataString(Path.GetFileName(fp)) + "\"}";
+                                body = "{\"ok\":true,\"file\":\"" + JsonEscape(fp) + "\",\"url\":\"http://127.0.0.1:" + PORT + "/img/" + Uri.EscapeDataString(Path.GetFileName(fp)) + "\"" +
+                                       ",\"via\":\"" + (viaPw ? "printwindow" : "crop") + "\",\"frame_ts\":\"" + FrameTsFrom(fp) + "\"" +
+                                       ",\"rect\":{\"x\":" + wr.X + ",\"y\":" + wr.Y + ",\"w\":" + wr.Width + ",\"h\":" + wr.Height + "}" +
+                                       (viaPw ? "" : ",\"hint\":\"默认=全屏截+裁剪(当前帧)。窗口被遮挡时会拍到挡在前面的内容 — 需要拍被遮挡窗口用 pw=1(PrintWindow, 注意可能旧帧)\"") + "}";
                             }
-                            Log("[shot] window " + q["window"]);
+                            Log("[shot] window " + q["window"] + " via=" + (viaPw ? "pw" : "crop"));
                         }
                         handled = true;
                     }
@@ -3930,7 +3994,7 @@ public partial class ShotService
                         Interlocked.Increment(ref ShotCount);
                         // url 字段: 供 DSH 助手消息用 Markdown 图片语法渲染 (http 绝对地址才显示)
                         string imgUrl = "http://127.0.0.1:" + PORT + "/img/" + Uri.EscapeDataString(Path.GetFileName(fp));
-                        body = "{\"ok\":true,\"file\":\"" + JsonEscape(fp) + "\",\"url\":\"" + imgUrl + "\",\"width\":" + r.Width + ",\"height\":" + r.Height +
+                        body = "{\"ok\":true,\"file\":\"" + JsonEscape(fp) + "\",\"url\":\"" + imgUrl + "\",\"frame_ts\":\"" + FrameTsFrom(fp) + "\",\"width\":" + r.Width + ",\"height\":" + r.Height +
                                ",\"bytes\":" + fi.Length + ",\"region\":{\"x\":" + r.X + ",\"y\":" + r.Y + ",\"w\":" + r.Width + ",\"h\":" + r.Height + "}" +
                                (useAxes ? ",\"axes\":true" : "") + "}";
                     }
@@ -3968,15 +4032,22 @@ public partial class ShotService
                     else
                     {
                         if (hasXY) MouseMove(x, y);
+                        // 2026-10-22 P0-1/P1-4: 效果校验 + 真实按下时长 (与 MCP mouse_click 同规格)
+                        int hx = x, hy = y;
+                        if (!hasXY) { POINT cp; GetCursorPos(out cp); hx = cp.x; hy = cp.y; }
+                        Rectangle efxR = CursorRegion(140);
+                        Bitmap efxBefore = (q.ContainsKey("check") && q["check"] == "0") ? null : CaptureRect(efxR);
+                        int holdMs = 30; if (q.ContainsKey("hold_ms")) { int hh; if (int.TryParse(q["hold_ms"], out hh) && hh >= 0 && hh <= 2000) holdMs = hh; }
                         byte[] mvks = ModsVks(mods);
                         foreach (byte vk in mvks) keybd_event(vk, 0, 0, UIntPtr.Zero); // 按住修饰键
-                        MouseClick(button, triple ? 3 : (dbl ? 2 : 1));
+                        MouseClick(button, triple ? 3 : (dbl ? 2 : 1), holdMs);
                         for (int i = mvks.Length - 1; i >= 0; i--) keybd_event(mvks[i], 0, 2, UIntPtr.Zero); // KEYEVENTF_KEYUP 逆序松开
+                        string efx = EffectCheckJson(efxBefore, efxR, 300);
                         body = "{\"ok\":true,\"button\":\"" + button + "\"" + (dbl ? ",\"double\":true" : "") + (triple ? ",\"triple\":true" : "") +
                                (mods != "" ? ",\"mods\":\"" + JsonEscape(mods) + "\"" : "") +
                                (hasXY ? ",\"x\":" + x + ",\"y\":" + y : "") +
-                               (landJson != "" ? ",\"at\":" + landJson : "") + "}";
-                        Log("[ctrl] mouse click " + button + (triple ? " triple" : (dbl ? " dbl" : "")) + (mods != "" ? " mods=" + mods : "") + (hasXY ? " @ " + x + "," + y : (landJson != "" ? " land=" + landJson : "")));
+                               (landJson != "" ? ",\"at\":" + landJson : "") + efx + "}";
+                        Log("[ctrl] mouse click " + button + (triple ? " triple" : (dbl ? " dbl" : "")) + (mods != "" ? " mods=" + mods : "") + (hasXY ? " @ " + x + "," + y : (landJson != "" ? " land=" + landJson : "")) + (efx.Contains("warning") ? " NO-EFFECT!" : ""));
                     }
                 }
                 else if (path == "/mouse/scroll")
@@ -3988,8 +4059,12 @@ public partial class ShotService
                         int sxp = 0, syp = 0;
                         bool hasPt = TryInt(q, "x", out sxp) && TryInt(q, "y", out syp);
                         if (hasPt) MouseMove(sxp, syp); // 滚轮作用于光标处, 先移到目标
-                        MouseScroll(d);
-                        body = "{\"ok\":true,\"delta\":" + d + (hasPt ? ",\"x\":" + sxp + ",\"y\":" + syp : "") + "}"; Log("[ctrl] scroll " + d + (hasPt ? " @ " + sxp + "," + syp : ""));
+                        // 2026-10-22 P1-3: 滚轮被吞自动降级 PgUp/PgDn, 返回真实滚动结论
+                        bool checkScroll = !(q.ContainsKey("check") && q["check"] == "0");
+                        string sefx = checkScroll ? MouseScrollChecked(d) : null;
+                        body = "{\"ok\":true,\"delta\":" + d + (hasPt ? ",\"x\":" + sxp + ",\"y\":" + syp : "") +
+                               (sefx == null ? ",\"method\":\"wheel\",\"scrolled\":\"unchecked\"" : sefx) + "}";
+                        Log("[ctrl] scroll " + d + (hasPt ? " @ " + sxp + "," + syp : "") + (sefx != null && sefx.Contains("warning") ? " NO-SCROLL!" : ""));
                     }
                 }
                 else if (path == "/keyboard/type")
@@ -4005,7 +4080,13 @@ public partial class ShotService
                             if (uipi != null) { code = 409; body = uipi; Log("[ctrl] type BLOCKED by uipi"); }
                             else
                             {
-                                int nl = 0; foreach (char cc in text) if (cc == '\n') nl++; TypeText(text, q.ContainsKey("nl") ? q["nl"] : ""); body = "{\"ok\":true,\"chars\":" + text.Length + ",\"newlines\":" + nl + (nl > 0 ? ",\"warn\":\"newlines sent as Shift+Enter (soft newline, no submit). pass nl=enter for real Enter; for exact multi-line paste prefer clipboard_set+ctrl+v\"" : "") + ",\"front\":" + FrontBriefJson() + "}"; Log("[ctrl] type " + text.Length + " chars" + (nl > 0 ? " (" + nl + " newlines!)" : ""));
+                                int nl = 0; foreach (char cc in text) if (cc == '\n') nl++;
+                                // 2026-10-22 P0-1: 效果校验
+                                Rectangle efxR = InputCheckRegion();
+                                Bitmap efxBefore = (text.Length == 0 || (q.ContainsKey("check") && q["check"] == "0")) ? null : CaptureRect(efxR);
+                                TypeText(text, q.ContainsKey("nl") ? q["nl"] : "");
+                                string efx = EffectCheckJson(efxBefore, efxR, 300);
+                                body = "{\"ok\":true,\"chars\":" + text.Length + ",\"newlines\":" + nl + (nl > 0 ? ",\"warn\":\"newlines sent as Shift+Enter (soft newline, no submit). pass nl=enter for real Enter; for exact multi-line paste prefer clipboard_set+ctrl+v\"" : "") + ",\"front\":" + FrontBriefJson() + efx + "}"; Log("[ctrl] type " + text.Length + " chars" + (nl > 0 ? " (" + nl + " newlines!)" : "") + (efx.Contains("warning") ? " NO-EFFECT!" : ""));
                             }
                         }
                     }
@@ -4017,7 +4098,15 @@ public partial class ShotService
                     {
                         string uipi = UipiCheck(GetForegroundWindow());
                         if (uipi != null) { code = 409; body = uipi; Log("[ctrl] press BLOCKED by uipi (" + q["keys"] + ")"); }
-                        else { PressCombo(q["keys"]); body = "{\"ok\":true,\"keys\":\"" + JsonEscape(q["keys"]) + "\",\"front\":" + FrontBriefJson() + "}"; Log("[ctrl] press " + q["keys"]); }
+                        else
+                        {
+                            // 2026-10-22 P0-1: 效果校验
+                            Rectangle efxR = InputCheckRegion();
+                            Bitmap efxBefore = (q.ContainsKey("check") && q["check"] == "0") ? null : CaptureRect(efxR);
+                            PressCombo(q["keys"]);
+                            string efx = EffectCheckJson(efxBefore, efxR, 300);
+                            body = "{\"ok\":true,\"keys\":\"" + JsonEscape(q["keys"]) + "\",\"front\":" + FrontBriefJson() + efx + "}"; Log("[ctrl] press " + q["keys"] + (efx.Contains("warning") ? " NO-EFFECT!" : ""));
+                        }
                     }
                 }
                 else if (path == "/app/run")
@@ -4714,6 +4803,7 @@ public partial class ShotService
 
         if (watchMode) { RunWatch(); return; }    // 自愈守护 (替代 shot-watcher.exe)
         EnsureWatchdog();   // 拉起 -watch 看门狗(崩溃自愈常驻); 已在跑则跳过
+        SyncDisplayVersion(); // 同步"应用和功能"里的显示版本 (自更新/覆盖 exe 不重跑安装器, 元数据会停在首次安装的版本)
 
         Thread srv = new Thread(new ThreadStart(ServerLoop));
         srv.IsBackground = true;
@@ -4961,6 +5051,41 @@ public partial class ShotService
         finally { Interlocked.Exchange(ref updatingFlag, 0); }
     }
 
+    // 同步"应用和功能/程序和功能"列表里显示的版本号。
+    // 根因: DisplayName/DisplayVersion 是 Inno Setup 安装器【首次安装】时写进 HKCU\...\Uninstall\{GUID}_is1 的;
+    //   之后无论自更新、手工覆盖 exe、还是远程部署, 都只替换 shot-service.exe 而不重跑安装器,
+    //   于是列表永远停在首次安装的版本 (2026-10-23 实测: 程序 0.0.28, 列表显示 0.0.21)。
+    // 做法: 启动即自愈 —— 遍历卸载键, 按 DisplayName 认出自己, 版本不一致才写; 一致则零写入, 幂等。
+    static void SyncDisplayVersion()
+    {
+        try
+        {
+            using (Microsoft.Win32.RegistryKey root = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", true))
+            {
+                if (root == null) return;
+                foreach (string sub in root.GetSubKeyNames())
+                {
+                    using (Microsoft.Win32.RegistryKey k = root.OpenSubKey(sub, true))
+                    {
+                        if (k == null) continue;
+                        string dn = k.GetValue("DisplayName") as string;
+                        if (string.IsNullOrEmpty(dn) || dn.IndexOf("Win Desktop Helper", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        string dv = k.GetValue("DisplayVersion") as string;
+                        string want = "Win Desktop Helper version " + APP_VERSION;
+                        if (string.Equals(dv, APP_VERSION, StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(dn, want, StringComparison.Ordinal)) return; // 已一致, 不动
+                        k.SetValue("DisplayVersion", APP_VERSION, Microsoft.Win32.RegistryValueKind.String);
+                        k.SetValue("DisplayName", want, Microsoft.Win32.RegistryValueKind.String);
+                        Log("sync display version: " + (dv ?? "(null)") + " -> " + APP_VERSION + " (key " + sub + ")");
+                        return;
+                    }
+                }
+            }
+        }
+        catch (Exception ex) { Log("sync display version err: " + ex.Message); }
+    }
+
     // ---- 模式: -watch 自愈守护 (替代独立 shot-watcher.exe) ----
     static bool ServiceAlive()
     {
@@ -5054,30 +5179,151 @@ public partial class ShotService
             var ser = new System.Web.Script.Serialization.JavaScriptSerializer();
             var msg = ser.Deserialize<Dictionary<string, object>>(line);
             object idObj; msg.TryGetValue("id", out idObj);
-            string id = idObj == null ? "null" : idObj.ToString();
+            // 2026-10-22 修两处: ① initialize 响应原本少一个收尾 } (根对象没闭合——stdio 模式从未被真用过所以没暴露);
+            // ② id 兼容字符串型 (手机端客户端可能发 "id":"xxx"), 数字型保持裸值
+            string idJson;
+            if (idObj == null) idJson = "null";
+            else if (idObj is int || idObj is long || idObj is double || idObj is decimal) idJson = idObj.ToString();
+            else idJson = "\"" + JsonEscape(idObj.ToString()) + "\"";
             string method = msg.ContainsKey("method") ? msg["method"].ToString() : "";
             Dictionary<string, object> prms = (msg.ContainsKey("params") && msg["params"] is Dictionary<string, object>)
                 ? (Dictionary<string, object>)msg["params"] : new Dictionary<string, object>();
 
             if (method == "initialize")
-                return "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"win-desktop-helper\",\"version\":\"" + APP_VERSION + "\"}}";
-            if (method == "ping") return "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{}}";
+                return "{\"jsonrpc\":\"2.0\",\"id\":" + idJson + ",\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"win-desktop-helper\",\"version\":\"" + APP_VERSION + "\"}}}";
+            if (method == "ping") return "{\"jsonrpc\":\"2.0\",\"id\":" + idJson + ",\"result\":{}}";
             if (method == "notifications/initialized" || method == "notifications/cancelled") return null;
             if (method == "tools/list")
-                return "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"tools\":" + McpToolsJson() + "}}";
+                return "{\"jsonrpc\":\"2.0\",\"id\":" + idJson + ",\"result\":{\"tools\":" + McpToolsJson() + "}}";
             if (method == "tools/call")
             {
                 string name = prms.ContainsKey("name") ? prms["name"].ToString() : "";
                 Dictionary<string, object> args = (prms.ContainsKey("arguments") && prms["arguments"] is Dictionary<string, object>)
                     ? (Dictionary<string, object>)prms["arguments"] : new Dictionary<string, object>();
-                return "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + McpCall(name, args, ref skillRead) + "}";
+                return "{\"jsonrpc\":\"2.0\",\"id\":" + idJson + ",\"result\":" + McpCall(name, args, ref skillRead) + "}";
             }
-            return "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}";
+            return "{\"jsonrpc\":\"2.0\",\"id\":" + idJson + ",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}";
         }
         catch (Exception ex) { Log("mcp parse err: " + ex.Message); return null; }
     }
 
     static string McpText(string s, bool isError) { return "{\"content\":[{\"type\":\"text\",\"text\":\"" + JsonEscape(s) + "\"}],\"isError\":" + (isError ? "true" : "false") + "}"; }
+
+    // 2026-10-22: HTTP /mcp 用的进程级"已读手册"状态（stdio 模式是每会话局部 ref，HTTP 无连接会话）
+    static bool mcpHttpSkillRead = false;
+
+    // 文本 + 可选图片本体（<8MB）——对齐 mcp-bridge.js 的行为：本地路径对远程客户端（手机）不可读，
+    // 截图类工具必须把 PNG 塞进 MCP image content 才有用
+    static string McpContent(string s, string imgFile, bool isError)
+    {
+        string img = "";
+        try
+        {
+            if (imgFile != null && imgFile.Length > 0)
+            {
+                FileInfo fi = new FileInfo(imgFile);
+                if (fi.Exists && fi.Length < 8L * 1024 * 1024)
+                {
+                    string mime = imgFile.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) || imgFile.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase) ? "image/jpeg"
+                        : imgFile.EndsWith(".webp", StringComparison.OrdinalIgnoreCase) ? "image/webp"
+                        : imgFile.EndsWith(".gif", StringComparison.OrdinalIgnoreCase) ? "image/gif"
+                        : imgFile.EndsWith(".bmp", StringComparison.OrdinalIgnoreCase) ? "image/bmp"
+                        : "image/png";
+                    img = ",{\"type\":\"image\",\"data\":\"" + Convert.ToBase64String(File.ReadAllBytes(imgFile)) + "\",\"mimeType\":\"" + mime + "\"}";
+                }
+            }
+        }
+        catch (Exception ex) { Log("mcp img embed err: " + ex.Message); }
+        return "{\"content\":[{\"type\":\"text\",\"text\":\"" + JsonEscape(s) + "\"}" + img + "],\"isError\":" + (isError ? "true" : "false") + "}";
+    }
+
+    // ---- 2026-10-22 远程文件/命令工具的公共件 ----
+    // 审计: delete/覆盖类必须记账。时间在 Log 前缀里, 这里补 操作+来源客户端+明细
+    static string mcpLastClient = "local";
+    static void FileAudit(string op, string detail) { Log("AUDIT[" + op + "] client=" + mcpLastClient + " " + detail); }
+
+    // MCP 布尔参数兼容: JSON true / "true" / "1" 都算开
+    static bool McpFlag(Dictionary<string, object> a, string key)
+    {
+        object v; if (a == null || !a.TryGetValue(key, out v) || v == null) return false;
+        if (v is bool) return (bool)v;
+        string s = v.ToString();
+        return s == "1" || s.Equals("true", StringComparison.OrdinalIgnoreCase);
+    }
+
+    static Encoding TextEnc(string name)
+    {
+        if (name == "" || name == "utf-8" || name == "utf8") return Encoding.UTF8;
+        try { return Encoding.GetEncoding(name); } catch { return Encoding.UTF8; }
+    }
+
+    // 隐藏窗口跑子进程, 异步收 stdout/stderr(防死锁), 超时杀整棵进程树, 返回 exit code
+    static int RunProc(string exe, string args, string cwd, System.Text.StringBuilder so, System.Text.StringBuilder se,
+                       int timeoutMs, int capChars, string encName, out bool timedOut)
+    {
+        timedOut = false;
+        Encoding oe;
+        try { oe = (encName == "" || encName == "gbk") ? Encoding.GetEncoding(936) : TextEnc(encName); } catch { oe = Encoding.GetEncoding(936); }
+        var psi = new ProcessStartInfo();
+        psi.FileName = exe; psi.Arguments = args; psi.WorkingDirectory = cwd;
+        psi.UseShellExecute = false; psi.CreateNoWindow = true;
+        psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
+        psi.StandardOutputEncoding = oe; psi.StandardErrorEncoding = oe;
+        var p = new Process(); p.StartInfo = psi;
+        p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null && so.Length < capChars) so.AppendLine(e.Data); };
+        p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null && se.Length < capChars) se.AppendLine(e.Data); };
+        p.Start();
+        p.BeginOutputReadLine(); p.BeginErrorReadLine();
+        if (!p.WaitForExit(timeoutMs))
+        {
+            timedOut = true;
+            try { Process.Start(new ProcessStartInfo("taskkill.exe", "/PID " + p.Id + " /T /F") { UseShellExecute = false, CreateNoWindow = true }); }
+            catch { try { p.Kill(); } catch { } }
+            try { p.WaitForExit(3000); } catch { }
+        }
+        else
+        {
+            p.WaitForExit(); // 无参重载: 等 async 输出管线排干, 否则 stdout/stderr 会丢 (.NET 经典坑)
+        }
+        int code = 0; try { code = p.ExitCode; } catch { }
+        try { p.Dispose(); } catch { }
+        return code;
+    }
+
+    // nssm 服务名单: 注册表里 ImagePath 含 nssm.exe 的服务 (需管理员, 本服务默认提权)
+    static List<string> NssmServiceNames()
+    {
+        var names = new List<string>();
+        try
+        {
+            var rk = Microsoft.Win32.Registry.LocalMachine.OpenSubKey("SYSTEM\\CurrentControlSet\\Services");
+            if (rk == null) return names;
+            foreach (string sub in rk.GetSubKeyNames())
+            {
+                try
+                {
+                    var sk = rk.OpenSubKey(sub);
+                    if (sk == null) continue;
+                    object ip = sk.GetValue("ImagePath");
+                    if (ip != null && ip.ToString().ToLower().IndexOf("nssm") >= 0) names.Add(sub);
+                    sk.Close();
+                }
+                catch { }
+            }
+            rk.Close();
+        }
+        catch { }
+        names.Sort(StringComparer.OrdinalIgnoreCase);
+        return names;
+    }
+
+    // 目录递归复制 (file_op copy 用)
+    static void DirCopy(string src, string dst)
+    {
+        Directory.CreateDirectory(dst);
+        foreach (string f in Directory.GetFiles(src)) File.Copy(f, Path.Combine(dst, Path.GetFileName(f)), true);
+        foreach (string d in Directory.GetDirectories(src)) DirCopy(d, Path.Combine(dst, Path.GetFileName(d)));
+    }
 
     static string McpCall(string name, Dictionary<string, object> a, ref bool skillRead)
     {
@@ -5117,7 +5363,12 @@ public partial class ShotService
                     }
                     string fp = McpParam(a, "axes") == "1" ? DoShotAxes(r) : DoShot(r);
                     FileInfo fi = new FileInfo(fp);
-                    return McpText("{\"ok\":true,\"file\":\"" + JsonEscape(fp) + "\",\"width\":" + r.Width + ",\"height\":" + r.Height + ",\"bytes\":" + fi.Length + (McpParam(a, "axes") == "1" ? ",\"axes\":true,\"origin\":{\"x\":" + r.X + ",\"y\":" + r.Y + "}" : "") + "}", false);
+                    // 2026-10-22 P0-2: 帧时间戳 — 调用方核对 frame_ts 可发现拿到的是旧帧
+                    string frameMeta = ",\"frame_ts\":\"" + FrameTsFrom(fp) + "\",\"via\":\"crop\"";
+                    // 2026-10-22: 远程客户端（手机）读不到本地路径，把图本体一起返回（image=0 只给路径）
+                    if (McpParam(a, "image") == "0")
+                        return McpText("{\"ok\":true,\"file\":\"" + JsonEscape(fp) + "\",\"width\":" + r.Width + ",\"height\":" + r.Height + ",\"bytes\":" + fi.Length + frameMeta + (McpParam(a, "axes") == "1" ? ",\"axes\":true,\"origin\":{\"x\":" + r.X + ",\"y\":" + r.Y + "}" : "") + "}", false);
+                    return McpContent("{\"ok\":true,\"file\":\"" + JsonEscape(fp) + "\",\"width\":" + r.Width + ",\"height\":" + r.Height + ",\"bytes\":" + fi.Length + frameMeta + (McpParam(a, "axes") == "1" ? ",\"axes\":true,\"origin\":{\"x\":" + r.X + ",\"y\":" + r.Y + "}" : "") + "}", fp, false);
                 }
                 case "window_info":
                 {
@@ -5134,22 +5385,46 @@ public partial class ShotService
                     bool triple = McpParam(a, "triple") == "1";
                     string mods = McpParam(a, "mods");
                     if (McpParam(a, "x") != "" && McpParam(a, "y") != "") MouseMove(McpParamInt(a, "x"), McpParamInt(a, "y"));
+                    // 2026-10-22 P0-1: 效果校验 — 点击后屏幕零变化 → warning, 不许再静默报 ok
+                    Rectangle efxR = CursorRegion(140);
+                    Bitmap efxBefore = McpParam(a, "check") == "0" ? null : CaptureRect(efxR);
+                    int holdMs = 30; if (McpParam(a, "hold_ms") != "") { int hh = McpParamInt(a, "hold_ms"); if (hh >= 0 && hh <= 2000) holdMs = hh; } // P1-4
                     byte[] mvks = ModsVks(mods);
                     foreach (byte vk in mvks) keybd_event(vk, 0, 0, UIntPtr.Zero);
-                    MouseClick(button, triple ? 3 : (dbl ? 2 : 1));
+                    MouseClick(button, triple ? 3 : (dbl ? 2 : 1), holdMs);
                     for (int i = mvks.Length - 1; i >= 0; i--) keybd_event(mvks[i], 0, 2, UIntPtr.Zero);
-                    return McpText("{\"ok\":true,\"button\":\"" + button + "\"" + (dbl ? ",\"double\":true" : "") + (triple ? ",\"triple\":true" : "") + (mods != "" ? ",\"mods\":\"" + JsonEscape(mods) + "\"" : "") + "}", false);
+                    string efx = EffectCheckJson(efxBefore, efxR, 300);
+                    return McpText("{\"ok\":true,\"button\":\"" + button + "\"" + (dbl ? ",\"double\":true" : "") + (triple ? ",\"triple\":true" : "") + (mods != "" ? ",\"mods\":\"" + JsonEscape(mods) + "\"" : "") + (McpParam(a, "hold_ms") != "" ? ",\"holdMs\":" + holdMs : "") + efx + "}", false);
                 }
                 case "mouse_scroll":
                 {
                     int d = McpParamInt(a, "delta");
                     string mx = McpParam(a, "x"), my = McpParam(a, "y");
                     if (mx != "" && my != "") MouseMove(int.Parse(mx), int.Parse(my));
-                    MouseScroll(d);
-                    return McpText("{\"ok\":true,\"delta\":" + d + (mx != "" ? ",\"x\":" + mx + ",\"y\":" + my : "") + "}", false);
+                    // 2026-10-22 P1-3: 滚轮被吞自动降级 PgUp/PgDn, 返回真实滚动结论
+                    string scrollEfx = McpParam(a, "check") == "0" ? null : MouseScrollChecked(d);
+                    if (scrollEfx == null) return McpText("{\"ok\":true,\"delta\":" + d + (mx != "" ? ",\"x\":" + mx + ",\"y\":" + my : "") + ",\"method\":\"wheel\",\"scrolled\":\"unchecked\"}", false);
+                    return McpText("{\"ok\":true,\"delta\":" + d + (mx != "" ? ",\"x\":" + mx + ",\"y\":" + my : "") + scrollEfx + "}", false);
                 }
-                case "keyboard_type": { string t = McpParam(a, "text"); int mnl = 0; foreach (char cc in t) if (cc == '\n') mnl++; TypeText(t, McpParam(a, "nl")); return McpText("{\"ok\":true,\"chars\":" + t.Length + ",\"newlines\":" + mnl + ",\"front\":" + FrontBriefJson() + "}", false); }
-                case "keyboard_press": { string k = McpParam(a, "keys"); PressCombo(k); return McpText("{\"ok\":true,\"keys\":\"" + JsonEscape(k) + "\"}", false); }
+                case "keyboard_type":
+                {
+                    string t = McpParam(a, "text"); int mnl = 0; foreach (char cc in t) if (cc == '\n') mnl++;
+                    Rectangle efxR = InputCheckRegion();
+                    Bitmap efxBefore = (t.Length == 0 || McpParam(a, "check") == "0") ? null : CaptureRect(efxR);
+                    TypeText(t, McpParam(a, "nl"));
+                    string efx = EffectCheckJson(efxBefore, efxR, 300);
+                    return McpText("{\"ok\":true,\"chars\":" + t.Length + ",\"newlines\":" + mnl + ",\"front\":" + FrontBriefJson() + efx + "}", false);
+                }
+                case "keyboard_press":
+                {
+                    string k = McpParam(a, "keys");
+                    Rectangle efxR = InputCheckRegion();
+                    Bitmap efxBefore = McpParam(a, "check") == "0" ? null : CaptureRect(efxR);
+                    PressCombo(k);
+                    string efx = EffectCheckJson(efxBefore, efxR, 300);
+                    return McpText("{\"ok\":true,\"keys\":\"" + JsonEscape(k) + "\"" + efx + "}", false);
+                }
+                case "input_probe": return McpText(InputProbe(), false);
                 case "app_run":
                 {
                     int waitMs = 0; int.TryParse(McpParam(a, "wait"), out waitMs);
@@ -5188,6 +5463,371 @@ public partial class ShotService
                     return McpText(PinFile(McpParam(a, "path"), px, py), false);
                 }
                 case "clipboard_get": return McpText(ClipboardGet(), false);
+                case "read_file":
+                {
+                    // 2026-10-22: 手机/远程客户端读不到本地路径, 把文件内容(或图片本体)直接经 MCP 返回
+                    string p = McpParam(a, "path");
+                    if (p == "") return McpText("{\"ok\":false,\"error\":\"path required\"}", true);
+                    FileInfo rfi = new FileInfo(p);
+                    if (!rfi.Exists) return McpText("{\"ok\":false,\"error\":\"file not found: " + JsonEscape(p) + "\"}", true);
+                    string rext = rfi.Extension.ToLower();
+                    bool rimg = rext == ".png" || rext == ".jpg" || rext == ".jpeg" || rext == ".gif" || rext == ".webp" || rext == ".bmp";
+                    if (rimg)
+                    {
+                        if (rfi.Length >= 8L * 1024 * 1024) return McpText("{\"ok\":false,\"error\":\"image too large (>8MB): " + rfi.Length + " bytes\"}", true);
+                        return McpContent("{\"ok\":true,\"file\":\"" + JsonEscape(p) + "\",\"bytes\":" + rfi.Length + "}", p, false);
+                    }
+                    // 2026-10-22 行范围模式: offset_line/max_lines 翻页读, 流式实现, >20MB 大文件也能按行读
+                    int roff = McpParamInt(a, "offset_line");
+                    int rlines = McpParamInt(a, "max_lines");
+                    if (roff > 1 || rlines > 0)
+                    {
+                        if (rlines <= 0) rlines = 500;
+                        if (rlines > 20000) rlines = 20000;
+                        if (roff <= 0) roff = 1;
+                        Encoding renc2 = TextEnc(McpParam(a, "encoding"));
+                        var lsb = new System.Text.StringBuilder();
+                        int lnum = 0, taken = 0;
+                        using (StreamReader lrd = new StreamReader(p, renc2))
+                        {
+                            string lline;
+                            while ((lline = lrd.ReadLine()) != null)
+                            {
+                                lnum++;
+                                if (lnum < roff) continue;
+                                if (taken >= rlines) break;
+                                lsb.AppendLine(lline); taken++;
+                            }
+                        }
+                        return McpText("[lines " + roff + "-" + (roff + taken - 1) + "]" + (taken == rlines ? " (可能还有后续行, 翻页继续传 offset_line=" + (roff + taken) + ")" : "") + "\n" + lsb.ToString(), false);
+                    }
+                    if (rfi.Length > 20L * 1024 * 1024) return McpText("{\"ok\":false,\"error\":\"file too large (>20MB): 传 offset_line=1&max_lines=500 按行翻页读\"}", true);
+                    int rmax = 20000;
+                    if (McpParam(a, "max_chars") != "") { int t = McpParamInt(a, "max_chars"); if (t > 0) rmax = t; }
+                    string rencN = McpParam(a, "encoding");
+                    string rtxt;
+                    try { rtxt = File.ReadAllText(p, TextEnc(rencN)); }
+                    catch { rtxt = File.ReadAllText(p, Encoding.GetEncoding(936)); } // UTF-8 失败落 GBK(中文Windows老文件)
+                    if (rtxt.Length > rmax) rtxt = rtxt.Substring(0, rmax) + "\n\n...(已截断, 原文共 " + rtxt.Length + " 字符, 可用 max_chars 调大或传 offset_line/max_lines 按行翻页)";
+                    return McpText(rtxt, false);
+                }
+                case "list_dir":
+                {
+                    // 2026-10-22: read_file 的姊妹工具, 手机端先看目录里有什么再读, 不用猜路径
+                    string p = McpParam(a, "path");
+                    if (p == "") return McpText("{\"ok\":false,\"error\":\"path required\"}", true);
+                    if (!Directory.Exists(p)) return McpText("{\"ok\":false,\"error\":\"directory not found: " + JsonEscape(p) + "\"}", true);
+                    int lmax = 500;
+                    if (McpParam(a, "limit") != "") { int lt = McpParamInt(a, "limit"); if (lt > 0) lmax = lt; }
+                    try
+                    {
+                        var ldi = new DirectoryInfo(p);
+                        var ldirs = ldi.GetDirectories();
+                        var lfiles = ldi.GetFiles();
+                        var lines = new List<string> { "path: " + p + "  |  total: " + (ldirs.Length + lfiles.Length) + " (dirs " + ldirs.Length + ", files " + lfiles.Length + ")" };
+                        foreach (var d in ldirs) lines.Add("dir   " + d.LastWriteTime.ToString("yyyy-MM-dd HH:mm") + "  " + d.Name + "/");
+                        foreach (var f in lfiles) lines.Add("file  " + f.Length.ToString().PadLeft(12) + "B  " + f.LastWriteTime.ToString("yyyy-MM-dd HH:mm") + "  " + f.Name);
+                        string lnote = "";
+                        if (lines.Count > lmax + 1)
+                        {
+                            lnote = "\n\n...(仅显示前 " + lmax + " 项, 共 " + (ldirs.Length + lfiles.Length) + " 项, 可用 limit 调大)";
+                            lines = lines.GetRange(0, lmax + 1);
+                        }
+                        return McpText(string.Join("\n", lines) + lnote, false);
+                    }
+                    catch (Exception lex) { return McpText("{\"ok\":false,\"error\":\"list failed: " + JsonEscape(lex.Message) + "\"}", true); }
+                }
+                case "run_cmd":
+                {
+                    // 2026-10-22: 远程端盲跑是最大痛点(app_run 只回 pid) —— 这里带 stdout/stderr/exit 回传
+                    string ccmd = McpParam(a, "command");
+                    if (ccmd == "") return McpText("{\"ok\":false,\"error\":\"command required (例: {\\\"command\\\": \\\"git -C C:/repo status\\\"}\"}", true);
+                    int cto = 30000; if (McpParam(a, "timeout_ms") != "") { int t = McpParamInt(a, "timeout_ms"); if (t > 0) cto = Math.Min(t, 300000); }
+                    int ccap = 60000; if (McpParam(a, "max_chars") != "") { int t = McpParamInt(a, "max_chars"); if (t > 0) ccap = Math.Min(t, 200000); }
+                    string cshell = McpParam(a, "shell"); if (cshell != "powershell") cshell = "cmd";
+                    string ccwd = McpParam(a, "cwd");
+                    if (ccwd == "" || !Directory.Exists(ccwd)) ccwd = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    string cexe, cargs;
+                    if (cshell == "powershell") { cexe = "powershell.exe"; cargs = "-NoProfile -ExecutionPolicy Bypass -Command " + ccmd; }
+                    else { cexe = Environment.GetEnvironmentVariable("ComSpec"); cargs = "/c " + ccmd; }
+                    var cso = new System.Text.StringBuilder(); var cse = new System.Text.StringBuilder();
+                    var csw = System.Diagnostics.Stopwatch.StartNew();
+                    bool ctimed;
+                    int ccode = RunProc(cexe, cargs, ccwd, cso, cse, cto, ccap, McpParam(a, "encoding"), out ctimed);
+                    csw.Stop();
+                    string cout = cso.ToString().TrimEnd(), cerr = cse.ToString().TrimEnd();
+                    if (cout.Length > ccap) cout = cout.Substring(0, ccap) + "\n...(stdout 截断, 可调 max_chars)";
+                    if (cerr.Length > 20000) cerr = cerr.Substring(0, 20000) + "\n...(stderr 截断)";
+                    string cj = "{\"ok\":true,\"exit\":" + ccode + (ctimed ? ",\"timedOut\":true,\"hint\":\"超时已杀进程树, 可调 timeout_ms(上限300000)或分段跑\"" : "") +
+                                ",\"durationMs\":" + csw.ElapsedMilliseconds + ",\"shell\":\"" + cshell + "\",\"cwd\":\"" + JsonEscape(ccwd) + "\"" +
+                                ",\"stdout\":\"" + JsonEscape(cout) + "\",\"stderr\":\"" + JsonEscape(cerr) + "\"}";
+                    return McpText(cj, ctimed);
+                }
+                case "write_file":
+                {
+                    string wpath = McpParam(a, "path");
+                    string wcontent = McpParam(a, "content");
+                    if (wpath == "") return McpText("{\"ok\":false,\"error\":\"path required\"}", true);
+                    if (wcontent.Length > 10 * 1024 * 1024) return McpText("{\"ok\":false,\"error\":\"content 太大(" + wcontent.Length + " chars > 10MB): 分段传(append=1 追加)或用 run_cmd 落盘\"}", true);
+                    bool wappend = McpFlag(a, "append");
+                    bool wdirs = McpFlag(a, "create_dirs");
+                    bool wbackup; object wbv;
+                    if (a != null && a.TryGetValue("backup", out wbv) && wbv != null) wbackup = McpFlag(a, "backup"); else wbackup = true;
+                    string wdir = "";
+                    try { wdir = Path.GetDirectoryName(Path.GetFullPath(wpath)); } catch { }
+                    if (wdir != "" && !Directory.Exists(wdir))
+                    {
+                        if (!wdirs) return McpText("{\"ok\":false,\"error\":\"父目录不存在: " + JsonEscape(wdir) + " (自动创建请带 create_dirs=1)\"}", true);
+                        Directory.CreateDirectory(wdir);
+                    }
+                    string wbak = "";
+                    if (!wappend && File.Exists(wpath))
+                    {
+                        if (wbackup)
+                        {
+                            wbak = wpath + ".bak-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                            File.Copy(wpath, wbak, true);
+                        }
+                        FileAudit("write_file.overwrite", "path=" + wpath + " backup=" + (wbak == "" ? "off" : wbak));
+                    }
+                    Encoding wenc = TextEnc(McpParam(a, "encoding"));
+                    if (wappend) File.AppendAllText(wpath, wcontent, wenc);
+                    else File.WriteAllText(wpath, wcontent, wenc);
+                    return McpText("{\"ok\":true,\"path\":\"" + JsonEscape(wpath) + "\",\"bytes\":" + wenc.GetByteCount(wcontent) + (wappend ? ",\"append\":true" : "") + (wbak != "" ? ",\"backup\":\"" + JsonEscape(wbak) + "\"" : "") + "}", false);
+                }
+                case "file_op":
+                {
+                    string fverb = McpParam(a, "verb");
+                    string fsrc = McpParam(a, "path");
+                    if (fverb == "" || fsrc == "") return McpText("{\"ok\":false,\"error\":\"verb 和 path 必填 (verb=copy/move/rename/mkdir/delete)\"}", true);
+                    if (fverb == "mkdir")
+                    {
+                        Directory.CreateDirectory(fsrc);
+                        return McpText("{\"ok\":true,\"verb\":\"mkdir\",\"path\":\"" + JsonEscape(fsrc) + "\"}", false);
+                    }
+                    if (fverb == "delete")
+                    {
+                        if (!File.Exists(fsrc) && !Directory.Exists(fsrc)) return McpText("{\"ok\":false,\"error\":\"not found: " + JsonEscape(fsrc) + "\"}", true);
+                        string pfull;
+                        try { pfull = Path.GetFullPath(fsrc).TrimEnd('\\'); } catch { return McpText("{\"ok\":false,\"error\":\"path 非法\"}", true); }
+                        string plow = pfull.ToLower();
+                        if (plow.Length <= 2) return McpText("{\"ok\":false,\"error\":\"拒绝删除盘根: " + JsonEscape(fsrc) + "\"}", true);
+                        string[] noDel = { "c:\\windows", "c:\\program files", "c:\\program files (x86)", "c:\\users" };
+                        foreach (string nd in noDel)
+                            if (plow == nd) return McpText("{\"ok\":false,\"error\":\"拒绝删除系统目录本身: " + JsonEscape(fsrc) + "\"}", true);
+                        if (!McpFlag(a, "confirm"))
+                        {
+                            // dry-run: 只报清单不删
+                            var would = new List<string>();
+                            int wcnt = 0;
+                            if (File.Exists(fsrc)) { wcnt = 1; would.Add(fsrc); }
+                            else
+                            {
+                                try { foreach (string wf in Directory.GetFiles(fsrc, "*", SearchOption.AllDirectories)) { wcnt++; if (would.Count < 100) would.Add(wf); } } catch { }
+                                try { foreach (string wd in Directory.GetDirectories(fsrc, "*", SearchOption.AllDirectories)) { wcnt++; if (would.Count < 100) would.Add(wd + "/"); } } catch { }
+                            }
+                            string wjson = "";
+                            for (int wi = 0; wi < would.Count; wi++) wjson += (wi > 0 ? "," : "") + "\"" + JsonEscape(would[wi]) + "\"";
+                            return McpText("{\"ok\":true,\"dryRun\":true,\"wouldDeleteCount\":" + wcnt + ",\"sample\":[" + wjson + "],\"hint\":\"确认删除请重发并带 confirm=1\"}", false);
+                        }
+                        FileAudit("file_op.delete", "path=" + fsrc);
+                        if (File.Exists(fsrc)) File.Delete(fsrc); else Directory.Delete(fsrc, true);
+                        return McpText("{\"ok\":true,\"verb\":\"delete\",\"path\":\"" + JsonEscape(fsrc) + "\"}", false);
+                    }
+                    // copy / move / rename
+                    string fdst = McpParam(a, "dst");
+                    if (fverb == "rename")
+                    {
+                        string fnn = McpParam(a, "name");
+                        if (fnn == "") return McpText("{\"ok\":false,\"error\":\"rename 需要 name=新名字\"}", true);
+                        fdst = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(fsrc)) ?? "", fnn);
+                    }
+                    if (fdst == "") return McpText("{\"ok\":false,\"error\":\"" + fverb + " 需要 dst=目标路径 (rename 用 name)\"}", true);
+                    if (!File.Exists(fsrc) && !Directory.Exists(fsrc)) return McpText("{\"ok\":false,\"error\":\"源不存在: " + JsonEscape(fsrc) + "\"}", true);
+                    bool fover = McpFlag(a, "overwrite");
+                    bool fexists = File.Exists(fdst) || Directory.Exists(fdst);
+                    if (fexists && !fover) return McpText("{\"ok\":false,\"error\":\"目标已存在: " + JsonEscape(fdst) + " (覆盖请带 overwrite=1)\"}", true);
+                    if (fexists) FileAudit("file_op." + fverb + ".overwrite", "src=" + fsrc + " dst=" + fdst);
+                    else FileAudit("file_op." + fverb, "src=" + fsrc + " dst=" + fdst);
+                    if (fverb == "copy")
+                    {
+                        if (Directory.Exists(fsrc)) DirCopy(fsrc, fdst);
+                        else File.Copy(fsrc, fdst, fover);
+                    }
+                    else
+                    {
+                        if (Directory.Exists(fsrc))
+                        {
+                            if (fexists) return McpText("{\"ok\":false,\"error\":\"目录 " + fverb + " 目标已存在无法覆盖, 先删/改名目标\"}", true);
+                            Directory.Move(fsrc, fdst);
+                        }
+                        else
+                        {
+                            if (fexists) File.Delete(fdst);
+                            File.Move(fsrc, fdst);
+                        }
+                    }
+                    return McpText("{\"ok\":true,\"verb\":\"" + fverb + "\",\"src\":\"" + JsonEscape(fsrc) + "\",\"dst\":\"" + JsonEscape(fdst) + "\"}", false);
+                }
+                case "search_files":
+                {
+                    string sroot = McpParam(a, "path");
+                    if (sroot == "" || !Directory.Exists(sroot)) return McpText("{\"ok\":false,\"error\":\"path 必须是存在的目录\"}", true);
+                    string spat = McpParam(a, "pattern"); if (spat == "") spat = "*";
+                    string skw = McpParam(a, "content");
+                    int sdepth = 5; if (McpParam(a, "max_depth") != "") { int t = McpParamInt(a, "max_depth"); if (t >= 0) sdepth = Math.Min(t, 20); }
+                    DateTime snewer = DateTime.MinValue;
+                    string snt = McpParam(a, "newer_than");
+                    if (snt != "" && !DateTime.TryParse(snt, out snewer)) return McpText("{\"ok\":false,\"error\":\"newer_than 格式应为 yyyy-MM-dd\"}", true);
+                    var nameHits = new List<string>();
+                    var contentHits = new List<string>();
+                    var dstack = new Stack<string>(); var zstack = new Stack<int>();
+                    int scanned = 0, dirSkipped = 0;
+                    dstack.Push(Path.GetFullPath(sroot)); zstack.Push(0);
+                    while (dstack.Count > 0 && nameHits.Count < 200 && contentHits.Count < 100)
+                    {
+                        string sdir = dstack.Pop(); int sdep = zstack.Pop();
+                        var sdi = new DirectoryInfo(sdir);
+                        try
+                        {
+                            foreach (FileInfo sf in sdi.GetFiles(spat))
+                            {
+                                scanned++;
+                                if (snewer != DateTime.MinValue && sf.LastWriteTime < snewer) continue;
+                                if (skw == "")
+                                {
+                                    if (nameHits.Count < 200) nameHits.Add(sf.FullName + "  " + sf.Length + "B  " + sf.LastWriteTime.ToString("yyyy-MM-dd HH:mm"));
+                                }
+                                else if (sf.Length > 0 && sf.Length < 2L * 1024 * 1024)
+                                {
+                                    try
+                                    {
+                                        int lno = 0;
+                                        foreach (string sl in File.ReadLines(sf.FullName))
+                                        {
+                                            lno++;
+                                            if (sl.IndexOf(skw, StringComparison.OrdinalIgnoreCase) >= 0)
+                                            {
+                                                contentHits.Add(sf.FullName + ":" + lno + ":" + sl.Trim());
+                                                if (contentHits.Count >= 100) break;
+                                            }
+                                        }
+                                    }
+                                    catch { }
+                                    if (contentHits.Count >= 100) break;
+                                }
+                            }
+                        }
+                        catch { }
+                        if (sdep < sdepth)
+                        {
+                            try { foreach (DirectoryInfo ssd in sdi.GetDirectories()) { dstack.Push(ssd.FullName); zstack.Push(sdep + 1); } }
+                            catch { dirSkipped++; }
+                        }
+                    }
+                    var sout = new System.Text.StringBuilder();
+                    sout.Append("search in " + sroot + " pattern=" + spat + (skw != "" ? " content=\"" + skw + "\"" : "") + " maxDepth=" + sdepth + " scanned=" + scanned);
+                    if (dirSkipped > 0) sout.Append(" (跳过不可读目录 " + dirSkipped + ")");
+                    if (skw == "")
+                    {
+                        sout.Append("\nname hits: " + nameHits.Count + (nameHits.Count >= 200 ? "(截断, 收窄 pattern)" : ""));
+                        foreach (string l in nameHits) sout.Append("\n" + l);
+                    }
+                    else
+                    {
+                        sout.Append("\ncontent hits: " + contentHits.Count + (contentHits.Count >= 100 ? "(截断)" : ""));
+                        foreach (string l in contentHits) sout.Append("\n" + l);
+                    }
+                    return McpText(sout.ToString(), false);
+                }
+                case "file_hash":
+                {
+                    string hpath = McpParam(a, "path");
+                    if (hpath == "" || !File.Exists(hpath)) return McpText("{\"ok\":false,\"error\":\"path 必须是存在的文件\"}", true);
+                    string halgo = McpParam(a, "algo").ToLower();
+                    System.Security.Cryptography.HashAlgorithm hh;
+                    if (halgo == "sha256") hh = System.Security.Cryptography.SHA256.Create();
+                    else if (halgo == "" || halgo == "md5") { halgo = "md5"; hh = System.Security.Cryptography.MD5.Create(); }
+                    else return McpText("{\"ok\":false,\"error\":\"algo 只支持 md5 / sha256\"}", true);
+                    string hhex;
+                    using (hh)
+                    {
+                        using (System.IO.FileStream hfs = File.OpenRead(hpath))
+                        {
+                            var hsb = new System.Text.StringBuilder();
+                            foreach (byte hbb in hh.ComputeHash(hfs)) hsb.Append(hbb.ToString("x2"));
+                            hhex = hsb.ToString();
+                        }
+                    }
+                    return McpText("{\"ok\":true,\"file\":\"" + JsonEscape(hpath) + "\",\"algo\":\"" + halgo + "\",\"hash\":\"" + hhex + "\",\"bytes\":" + new FileInfo(hpath).Length + "}", false);
+                }
+                case "sys_info":
+                {
+                    var ssb = new System.Text.StringBuilder();
+                    ssb.AppendLine("host: " + Environment.MachineName + " | user: " + Environment.UserName + " | session: " + Process.GetCurrentProcess().SessionId + " | elevated: " + (IsElevated() ? "yes" : "no") + " | service uptimeSec: " + (int)(DateTime.Now - StartTime).TotalSeconds);
+                    // nssm 服务清单 + 状态
+                    var snames = NssmServiceNames();
+                    var smap = new Dictionary<string, string>();
+                    var sso = new System.Text.StringBuilder(); var sse = new System.Text.StringBuilder(); bool sto;
+                    RunProc("sc.exe", "query state= all", Environment.SystemDirectory, sso, sse, 20000, 500000, "gbk", out sto);
+                    string scur = null;
+                    foreach (string sln in sso.ToString().Split('\n'))
+                    {
+                        string st = sln.TrimEnd();
+                        if (st.StartsWith("SERVICE_NAME:")) scur = st.Substring(13).Trim();
+                        else if (scur != null && st.IndexOf("STATE", StringComparison.Ordinal) >= 0)
+                        {
+                            int ci = st.IndexOf(':');
+                            if (ci >= 0)
+                            {
+                                string sst = st.Substring(ci + 1).Trim();
+                                int sp2 = sst.IndexOf(' ');
+                                if (sp2 > 0) sst = sst.Substring(sp2 + 1).Trim();
+                                smap[scur] = sst;
+                            }
+                        }
+                    }
+                    ssb.AppendLine("--- nssm services: " + snames.Count);
+                    int srun = 0;
+                    foreach (string sn in snames)
+                    {
+                        string sstt; smap.TryGetValue(sn, out sstt);
+                        if (sstt == null) sstt = "?";
+                        if (sstt == "RUNNING") srun++;
+                        ssb.AppendLine("  " + sstt.PadRight(9) + " " + sn);
+                    }
+                    ssb.AppendLine("  running: " + srun + " / " + snames.Count);
+                    // 端口占用
+                    var pso = new System.Text.StringBuilder(); var pse = new System.Text.StringBuilder(); bool pto;
+                    RunProc("netstat.exe", "-ano", Environment.SystemDirectory, pso, pse, 20000, 400000, "gbk", out pto);
+                    string portsW = McpParam(a, "ports");
+                    var wantPorts = new List<string>();
+                    foreach (string pt in portsW.Split(',')) { string pt2 = pt.Trim(); if (pt2 != "") wantPorts.Add(pt2); }
+                    ssb.AppendLine("--- listening ports" + (wantPorts.Count > 0 ? " (filter: " + portsW + ")" : "") + ":");
+                    int pshown = 0;
+                    var pidName = new Dictionary<string, string>();
+                    foreach (string pln in pso.ToString().Split('\n'))
+                    {
+                        if (pln.IndexOf("LISTENING", StringComparison.Ordinal) < 0) continue;
+                        string[] cols = pln.Trim().Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (cols.Length < 4) continue;
+                        string laddr = cols[1]; string lpid = cols[cols.Length - 1];
+                        int lci = laddr.LastIndexOf(':');
+                        string lport = lci >= 0 ? laddr.Substring(lci + 1) : "";
+                        if (wantPorts.Count > 0 && !wantPorts.Contains(lport)) continue;
+                        if (!pidName.ContainsKey(lpid)) { string pn = "?"; try { pn = Process.GetProcessById(int.Parse(lpid)).ProcessName; } catch { } pidName[lpid] = pn; }
+                        ssb.AppendLine("  " + cols[0] + "  " + laddr.PadRight(24) + " pid " + lpid + " (" + pidName[lpid] + ")");
+                        if (++pshown >= 150) { ssb.AppendLine("  ...(截断, 可传 ports= 逗号列表过滤)"); break; }
+                    }
+                    // 磁盘
+                    ssb.AppendLine("--- disks:");
+                    foreach (DriveInfo drv in DriveInfo.GetDrives())
+                    {
+                        if (!drv.IsReady || drv.DriveType != DriveType.Fixed) continue;
+                        ssb.AppendLine("  " + drv.Name + " free " + (drv.AvailableFreeSpace / 1073741824.0).ToString("F1") + "GB / " + (drv.TotalSize / 1073741824.0).ToString("F1") + "GB");
+                    }
+                    return McpText(ssb.ToString(), false);
+                }
                 case "clipboard_history":
                 {
                     int lim = McpParamInt(a, "limit");
@@ -5353,34 +5993,43 @@ public partial class ShotService
             "{\"name\":\"active_window\",\"description\":\"获取当前活动窗口信息 {title,process,rect}\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}}," +
             "{\"name\":\"monitors\",\"description\":\"列出显示器元数据（分辨率/主屏/设备名）\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}}," +
             "{\"name\":\"mouse_move\",\"description\":\"移动鼠标到物理像素坐标\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\"]}}," +
-            "{\"name\":\"mouse_click\",\"description\":\"点击。button=left|right|middle，double=1 双击，triple=1 三击选整行(坐标务必行内 rect.x+20 以上, 左边缘2px触发全选实测坑)，mods=shift/ctrl/alt 按住修饰键点击(选范围/多选)。返回 at=落点顶层窗口(process/title/front)；front=1 时落点非前台直接拒点\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"button\":{\"type\":\"string\"},\"double\":{\"type\":\"number\"},\"triple\":{\"type\":\"number\"},\"mods\":{\"type\":\"string\"},\"front\":{\"type\":\"number\"}}}}," +
-            "{\"name\":\"mouse_scroll\",\"description\":\"滚轮：正数=向上滚，负数=向下滚（典型 ±120/格）。可选 x,y 先移动到目标坐标再滚\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"delta\":{\"type\":\"number\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}},\"required\":[\"delta\"]}}," +
-            "{\"name\":\"keyboard_type\",\"description\":\"向当前聚焦输入框打字。中文/emoji 直接支持（Unicode 事件，不依赖输入法）。≤2000 字符\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"text\":{\"type\":\"string\"},\"nl\":{\"type\":\"string\"}},\"required\":[\"text\"]}}," +
+            "{\"name\":\"mouse_click\",\"description\":\"点击。button=left|right|middle，double=1 双击，triple=1 三击选整行(坐标务必行内 rect.x+20 以上, 左边缘2px触发全选实测坑)，mods=shift/ctrl/alt 按住修饰键点击(选范围/多选)，hold_ms=按下时长(默认30ms真实按下时长; 瞬时点击只触发hover不激活时加大到120)。返回 at=落点顶层窗口(process/title/front)；front=1 时落点非前台直接拒点；effect=点击后300ms屏幕对比(零变化带 warning:input_sent_but_no_effect — 见到它立即跑 input_probe)；check=0 关效果校验\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"button\":{\"type\":\"string\"},\"double\":{\"type\":\"number\"},\"triple\":{\"type\":\"number\"},\"mods\":{\"type\":\"string\"},\"front\":{\"type\":\"number\"},\"hold_ms\":{\"type\":\"number\"},\"check\":{\"type\":\"number\"}}}}," +
+            "{\"name\":\"mouse_scroll\",\"description\":\"滚轮：正数=向上滚，负数=向下滚（典型 ±120/格）。可选 x,y 先移动到目标坐标再滚。滚完自动屏幕对比校验，滚轮被吞(Edge设置页textarea等)自动降级 PageUp/PageDn 并在 method=keys_fallback 里如实报；scrolled:false=两种都没滚动\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"delta\":{\"type\":\"number\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"check\":{\"type\":\"number\"}},\"required\":[\"delta\"]}}," +
+            "{\"name\":\"keyboard_type\",\"description\":\"向当前聚焦输入框打字。中文/emoji 直接支持（Unicode 事件，不依赖输入法）。≤2000 字符。返回 effect=打字后300ms屏幕对比(零变化带 warning:input_sent_but_no_effect)；check=0 关校验\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"text\":{\"type\":\"string\"},\"nl\":{\"type\":\"string\"},\"check\":{\"type\":\"number\"}},\"required\":[\"text\"]}}," +
             "{\"name\":\"keyboard_press\",\"description\":\"按组合键，如 ctrl+shift+a / enter / alt+f4 / win / ctrl+s\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"keys\":{\"type\":\"string\"}},\"required\":[\"keys\"]}}," +
             "{\"name\":\"app_run\",\"description\":\"运行程序/打开（exe/快捷方式/URL）。GUI 会在用户桌面可见。多进程应用(微信/Electron)启动后会换进程换窗, 返回的 hwnd 可能是过渡态: 建议 wait=3000 + process=进程名, 服务端会等窗口 rect 稳定后再返回并带 stable 标记\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"args\":{\"type\":\"string\"},\"wait\":{\"type\":\"number\",\"description\":\"找到窗口后额外等待稳定的毫秒数(建议 3000), 0=不等待(旧行为)\"},\"process\":{\"type\":\"string\",\"description\":\"只认该进程名的窗口, 如 Weixin\"}},\"required\":[\"path\"]}}," +
             "{\"name\":\"taskbar_volume\",\"description\":\"任务栏滚轮调音量（常驻功能）。enabled=0/1 开关，step=每次滚轮音量变化百分比(1-20,默认2)，reverse=1 反向(滚轮上=减小)。不带参返回当前状态。\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"enabled\":{\"type\":\"number\"},\"step\":{\"type\":\"number\"},\"reverse\":{\"type\":\"number\"}}}}," +
             "{\"name\":\"pick_config\",\"description\":\"划词悬浮球配置。enabled=0/1 开关划词功能(立即生效并持久化); askEndpoint/askKey/askModel 改「问AI」后端(默认 litellm :4000 / GwV4F); askPrompt 问AI附加提示词(定制回答风格, 传 | 清空回默认)。不带参返回当前状态。翻译引擎在设置页「翻译」节配置。\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"enabled\":{\"type\":\"number\"},\"askEndpoint\":{\"type\":\"string\"},\"askKey\":{\"type\":\"string\"},\"askModel\":{\"type\":\"string\"},\"askPrompt\":{\"type\":\"string\"}}}}," +
             "{\"name\":\"clipboard_history\",\"description\":\"读取剪贴板历史（常驻监听，最多50条，最新在前）。limit=返回条数(可选)。给AI复用刚复制的内容。\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"limit\":{\"type\":\"number\"}}}}," +
-            "{\"name\":\"win_manage\",\"description\":\"窗口管理。verb=activate|max|min|restore|snap|close|move|wait|list|listall。snap: 三均分用 pos=zthirdleft|zthirdmid|zthirdright(系统Win+Z+Esc)；半屏/四分 sysleft|sysright|systopleft|…(Win+方向+Esc)；无前缀=MoveWindow 画矩形。layout=/zone= 覆盖 Win+Z 数字键\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"verb\":{\"type\":\"string\"},\"hwnd\":{\"type\":\"number\"},\"title\":{\"type\":\"string\"},\"pid\":{\"type\":\"number\"},\"pos\":{\"type\":\"string\"},\"monitor\":{\"type\":\"string\"},\"cols\":{\"type\":\"number\"},\"col\":{\"type\":\"number\"},\"colspan\":{\"type\":\"number\"},\"rows\":{\"type\":\"number\"},\"row\":{\"type\":\"number\"},\"rowspan\":{\"type\":\"number\"},\"layout\":{\"type\":\"number\"},\"zone\":{\"type\":\"number\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"w\":{\"type\":\"number\"},\"h\":{\"type\":\"number\"},\"timeout\":{\"type\":\"number\"}},\"required\":[\"verb\"]}," +
-            "{\"name\":\"mouse_down\",\"description\":\"按住鼠标键不松。button=left(默认)/right/middle。与mouse_up配对可自定义拖拽\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"button\":{\"type\":\"string\"}}}," +
-            "{\"name\":\"mouse_up\",\"description\":\"松开鼠标键。button=left(默认)/right/middle\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"button\":{\"type\":\"string\"}}}," +
-            "{\"name\":\"mouse_drag\",\"description\":\"左键拖拽一条龙: 从x1,y1按住平滑拖到x2,y2再松开。ms=总时长毫秒(默认300)\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"x1\":{\"type\":\"number\"},\"y1\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"ms\":{\"type\":\"number\"}},\"required\":[\"x1\",\"y1\",\"x2\",\"y2\"]}," +
-            "{\"name\":\"mouse_pos\",\"description\":\"查当前鼠标光标物理像素坐标\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}," +
-            "{\"name\":\"keyboard_hold\",\"description\":\"按住组合键ms毫秒再松开(如按住win拖窗口)。keys格式同keyboard_press\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"keys\":{\"type\":\"string\"},\"ms\":{\"type\":\"number\"}},\"required\":[\"keys\"]}," +
-            "{\"name\":\"clipboard_set\",\"description\":\"写文本到剪贴板(替代手动复制)\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}," +
-            "{\"name\":\"clipboard_get\",\"description\":\"直读当前剪贴板(多格式): text=文本/image=PNG路径+md5(Read看图/OCR通道)/files=文件路径列表\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}}" +
-            "{\"name\":\"ocr_image\",\"description\":\"对截图文件跑OCR(qwen3-vl本地)。path=PNG(须截图目录内), 返回chars+text; 可选wait毫秒\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"wait\":{\"type\":\"number\"}},\"required\":[\"path\"]}}" +
-            "{\"name\":\"pin_image\",\"description\":\"图片文件钉到桌面(贴图窗,同截图工具条贴图): 左键拖动/滚轮缩放/双击关闭。path=PNG, x/y缺省居中\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}},\"required\":[\"path\"]}}" +
-            "{\"name\":\"ui_readall\",\"description\":\"批量读整棵元素树的 Name/Value(输入框内容)/类型 — 找输入框里的值/页面文本时用这个, 比 ui_read 逐个快。title=窗口标题, max=上限(默认300)\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"title\":{\"type\":\"string\"},\"hwnd\":{\"type\":\"number\"},\"max\":{\"type\":\"number\"}}}," +
+            "{\"name\":\"win_manage\",\"description\":\"窗口管理。verb=activate|max|min|restore|snap|close|move|wait|list|listall。snap: 三均分用 pos=zthirdleft|zthirdmid|zthirdright(系统Win+Z+Esc)；半屏/四分 sysleft|sysright|systopleft|…(Win+方向+Esc)；无前缀=MoveWindow 画矩形。layout=/zone= 覆盖 Win+Z 数字键\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"verb\":{\"type\":\"string\"},\"hwnd\":{\"type\":\"number\"},\"title\":{\"type\":\"string\"},\"pid\":{\"type\":\"number\"},\"pos\":{\"type\":\"string\"},\"monitor\":{\"type\":\"string\"},\"cols\":{\"type\":\"number\"},\"col\":{\"type\":\"number\"},\"colspan\":{\"type\":\"number\"},\"rows\":{\"type\":\"number\"},\"row\":{\"type\":\"number\"},\"rowspan\":{\"type\":\"number\"},\"layout\":{\"type\":\"number\"},\"zone\":{\"type\":\"number\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"w\":{\"type\":\"number\"},\"h\":{\"type\":\"number\"},\"timeout\":{\"type\":\"number\"}},\"required\":[\"verb\"]}}," +
+            "{\"name\":\"mouse_down\",\"description\":\"按住鼠标键不松。button=left(默认)/right/middle。与mouse_up配对可自定义拖拽\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"button\":{\"type\":\"string\"}}}}," +
+            "{\"name\":\"mouse_up\",\"description\":\"松开鼠标键。button=left(默认)/right/middle\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"button\":{\"type\":\"string\"}}}}," +
+            "{\"name\":\"mouse_drag\",\"description\":\"左键拖拽一条龙: 从x1,y1按住平滑拖到x2,y2再松开。ms=总时长毫秒(默认300)\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"x1\":{\"type\":\"number\"},\"y1\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"ms\":{\"type\":\"number\"}},\"required\":[\"x1\",\"y1\",\"x2\",\"y2\"]}}," +
+            "{\"name\":\"mouse_pos\",\"description\":\"查当前鼠标光标物理像素坐标\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}}," +
+            "{\"name\":\"keyboard_hold\",\"description\":\"按住组合键ms毫秒再松开(如按住win拖窗口)。keys格式同keyboard_press\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"keys\":{\"type\":\"string\"},\"ms\":{\"type\":\"number\"}},\"required\":[\"keys\"]}}," +
+            "{\"name\":\"clipboard_set\",\"description\":\"写文本到剪贴板(替代手动复制)\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}," +
+            "{\"name\":\"clipboard_get\",\"description\":\"直读当前剪贴板(多格式): text=文本/image=PNG路径+md5(Read看图/OCR通道)/files=文件路径列表\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}}," +
+            "{\"name\":\"ocr_image\",\"description\":\"对截图文件跑OCR(qwen3-vl本地)。path=PNG(须截图目录内), 返回chars+text; 可选wait毫秒\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"wait\":{\"type\":\"number\"}},\"required\":[\"path\"]}}," +
+            "{\"name\":\"pin_image\",\"description\":\"图片文件钉到桌面(贴图窗,同截图工具条贴图): 左键拖动/滚轮缩放/双击关闭。path=PNG, x/y缺省居中\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}},\"required\":[\"path\"]}}," +
+            "{\"name\":\"ui_readall\",\"description\":\"批量读整棵元素树的 Name/Value(输入框内容)/类型 — 找输入框里的值/页面文本时用这个, 比 ui_read 逐个快。title=窗口标题, max=上限(默认300)\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"title\":{\"type\":\"string\"},\"hwnd\":{\"type\":\"number\"},\"max\":{\"type\":\"number\"}}}}," +
             "{\"name\":\"record_start\",\"description\":\"开始录屏/录GIF。x,y,w,h=区域(默认全屏), fps=帧率(默认10,上限30), fmt=mp4|gif(gif上限120s自动停, 停止后需数秒编码)。无音频。用 record_stop 结束\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"w\":{\"type\":\"number\"},\"h\":{\"type\":\"number\"},\"fps\":{\"type\":\"number\"},\"fmt\":{\"type\":\"string\",\"enum\":[\"mp4\",\"gif\"]}}}}," +
             "{\"name\":\"record_stop\",\"description\":\"停止录屏/录GIF, 返回文件路径\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}}," +
             "{\"name\":\"record_status\",\"description\":\"查录屏状态(是否在录/已录秒数/文件)\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}}," +
             "{\"name\":\"app_runas\",\"description\":\"以管理员运行程序(触发UAC, 用户点确认才执行; AI无法静默提权)。path=程序, args=参数\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"args\":{\"type\":\"string\"}},\"required\":[\"path\"]}}," +
-            "{\"name\":\"ui_click\",\"description\":\"按ui_tree索引语义点击元素(Invoke/Toggle/Expand/Select优先,无模式退坐标中心)。title=窗口标题,i=元素索引\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"title\":{\"type\":\"string\"},\"hwnd\":{\"type\":\"number\"},\"i\":{\"type\":\"number\"}},\"required\":[\"i\"]}," +
-            "{\"name\":\"ui_set\",\"description\":\"按索引直接写输入框值(ValuePattern,不走键盘输入法)。title=窗口标题,i=索引,value=文本\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"title\":{\"type\":\"string\"},\"hwnd\":{\"type\":\"number\"},\"i\":{\"type\":\"number\"},\"value\":{\"type\":\"string\"}},\"required\":[\"i\",\"value\"]}," +
-            "{\"name\":\"ui_read\",\"description\":\"按索引读元素Name/Value/类名/类型(比OCR准)。title=窗口标题,i=索引\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"title\":{\"type\":\"string\"},\"hwnd\":{\"type\":\"number\"},\"i\":{\"type\":\"number\"}},\"required\":[\"i\"]}," +
+            "{\"name\":\"ui_click\",\"description\":\"按ui_tree索引语义点击元素(Invoke/Toggle/Expand/Select优先,无模式退坐标中心)。title=窗口标题,i=元素索引\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"title\":{\"type\":\"string\"},\"hwnd\":{\"type\":\"number\"},\"i\":{\"type\":\"number\"}},\"required\":[\"i\"]}}," +
+            "{\"name\":\"ui_set\",\"description\":\"按索引直接写输入框值(ValuePattern,不走键盘输入法)。title=窗口标题,i=索引,value=文本\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"title\":{\"type\":\"string\"},\"hwnd\":{\"type\":\"number\"},\"i\":{\"type\":\"number\"},\"value\":{\"type\":\"string\"}},\"required\":[\"i\",\"value\"]}}," +
+            "{\"name\":\"ui_read\",\"description\":\"按索引读元素Name/Value/类名/类型(比OCR准)。title=窗口标题,i=索引\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"title\":{\"type\":\"string\"},\"hwnd\":{\"type\":\"number\"},\"i\":{\"type\":\"number\"}},\"required\":[\"i\"]}}," +
             "{\"name\":\"get_skill\",\"description\":\"【必须先调用】获取本服务 SKILL 操作手册（铁律/避坑/流程）。所有工具首次调用前强制先读本 SKILL，否则报错。踩坑必须 update_skill 写回，禁止只写记忆。\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}}," +
             "{\"name\":\"update_skill\",\"description\":\"【踩坑必写】把新踩坑经验写回共享 SKILL.md（全体 agent 共享，立即生效）。title=小节标题，entry=markdown 正文\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"title\":{\"type\":\"string\"},\"entry\":{\"type\":\"string\"}},\"required\":[\"title\",\"entry\"]}}," +
+            "{\"name\":\"read_file\",\"description\":\"读本地文件内容(远程客户端/手机读不到电脑本地路径,用这个取)。文本返回text(默认截前20000字符,max_chars可调); offset_line+max_lines 按行翻页读(大日志/大文件>20MB必用, 例 offset_line=1&max_lines=500, 返回头带翻页提示); encoding 默认utf-8(乱码传gbk); 图片(png/jpg/jpeg/gif/webp/bmp且<8MB)直接返回图片content。path=绝对路径\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"max_chars\":{\"type\":\"number\"},\"offset_line\":{\"type\":\"number\"},\"max_lines\":{\"type\":\"number\"},\"encoding\":{\"type\":\"string\"}},\"required\":[\"path\"]}}," +
+            "{\"name\":\"list_dir\",\"description\":\"列目录内容(read_file的姊妹工具: 手机端看不到电脑文件系统, 先用这个看目录里有什么再读, 不用猜路径)。返回子目录/文件名单+大小+修改时间, 默认前500项(limit可调)。path=绝对路径\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"}},\"required\":[\"path\"]}}," +
+            "{\"name\":\"run_cmd\",\"description\":\"在用户会话隐藏窗口执行命令并回传 stdout/stderr/exit code(比 app_run 强: 有输出不是盲跑)。shell=cmd(默认)/powershell; timeout_ms 默认30000上限300000; max_chars 截断上限(默认60000); cwd 工作目录(默认用户主目录); encoding 输出编码默认gbk(乱码时传utf-8)。注意: 以本服务权限(管理员)执行, 删库跑路请自重\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"command\":{\"type\":\"string\"},\"shell\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"number\"},\"max_chars\":{\"type\":\"number\"},\"cwd\":{\"type\":\"string\"},\"encoding\":{\"type\":\"string\"}},\"required\":[\"command\"]}}," +
+            "{\"name\":\"write_file\",\"description\":\"写文本文件。path+content; append=1 追加; create_dirs=1 自动建父目录(默认关, 父目录不存在会报错提示); encoding 默认utf-8(支持gbk)。>10MB 拒绝(分段 append)。覆盖已有文件前自动备份为 path.bak-<时间戳>, backup=0 关备份\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"append\":{\"type\":\"boolean\"},\"create_dirs\":{\"type\":\"boolean\"},\"backup\":{\"type\":\"boolean\"},\"encoding\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}," +
+            "{\"name\":\"file_op\",\"description\":\"文件操作五合一: verb=copy/move/rename/mkdir/delete。copy/move 用 path(源)+dst(目标), 已存在需 overwrite=1; rename 用 path+name(新名字, 同目录); mkdir 用 path(可多级); delete 必须带 confirm=1 才真删(否则只返回将被删的清单=dry-run), 目录递归删。系统目录(C:/Windows 等)与盘根拒绝删。delete/move/copy 记审计日志\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"verb\":{\"type\":\"string\",\"enum\":[\"copy\",\"move\",\"rename\",\"mkdir\",\"delete\"]},\"path\":{\"type\":\"string\"},\"dst\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"overwrite\":{\"type\":\"boolean\"},\"confirm\":{\"type\":\"number\"}},\"required\":[\"verb\",\"path\"]}}," +
+            "{\"name\":\"search_files\",\"description\":\"按文件名通配递归搜文件, 可选内容grep。path=起始目录; pattern=文件名通配(如 *.toml, 默认*); content=可选关键字(命中返回 文件:行号:行内容, 截前100条, 只扫<2MB文本); max_depth 默认5(0-20); newer_than=只要此日期后修改的(格式 yyyy-MM-dd)。文件名命中截前200条\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"max_depth\":{\"type\":\"number\"},\"newer_than\":{\"type\":\"string\"}},\"required\":[\"path\"]}}," +
+            "{\"name\":\"file_hash\",\"description\":\"算文件哈希校验一致性(写完文件后核对用)。algo=md5(默认)/sha256, 流式计算任意大小文件\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"algo\":{\"type\":\"string\",\"enum\":[\"md5\",\"sha256\"]}},\"required\":[\"path\"]}}," +
+            "{\"name\":\"sys_info\",\"description\":\"只读系统快照: nssm服务清单+状态 / 端口占用(ports=可选逗号列表如 80,443,18800, 缺省给全部LISTENING)/ 磁盘剩余空间 / 会话号+权限 / 服务uptime。手机端判断\\\"能不能动手\\\"先调这个\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"ports\":{\"type\":\"string\"}}}}," +
+            "{\"name\":\"input_probe\",\"description\":\"输入链路自检(2026-10-22 合成输入静默失效1.5h教训): 点任务栏开始按钮→等开始菜单弹出→Esc收起, 10秒内给 verdict=alive|dead 结论。什么时候跑: ①click/type 返回 effect.warning=input_sent_but_no_effect ②/health 里 effectWarnStreak>0 ③动手前怀疑输入不对劲。verdict=dead 时: 所有合成输入的 ok:true 都不可信, 改 UIA/键盘流逐个验证或重启服务\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}}," +
             "{\"name\":\"tray_click\",\"description\":\"托盘唤回(Win+B 键盘流)。name=图标名；Enter 单击；勿 double=1（会把刚显示的窗再藏回去）；找不到如实 ok:false 带焦点轨迹。点击后重新 window_info(process=...) 或 win_manage listall 验证\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\"},\"button\":{\"type\":\"string\"},\"double\":{\"type\":\"number\"}},\"required\":[\"name\"]}}" +
             "]";
     }

@@ -76,7 +76,7 @@ Windows 从 Vista 起引入 **Session 0 隔离**：以服务方式运行的程�
 - 剪贴板/音量：开关与参数，保存即生效
 - 配置持久化：安装目录 `shot-service.json`（含密钥，安装包已排除、不覆盖用户已有配置）
 
-## 给 AI Agent 的能力（HTTP + MCP，27 个工具）
+## 给 AI Agent 的能力（HTTP + MCP，42 个工具）
 
 先 `GET /health` 确认存活（`session:1`）。两种接入等价：
 
@@ -105,6 +105,27 @@ Windows 从 Vista 起引入 **Session 0 隔离**：以服务方式运行的程�
 `keyboard_type` `keyboard_press` `keyboard_hold` `ui_tree` `ui_click` `ui_set` `ui_read` `ui_readall`
 `record_start` `record_stop` `record_status` `clipboard_history` `clipboard_set`
 `app_run` `app_runas` `taskbar_volume` `get_skill` `update_skill`。
+
+### 方式三：MCP over HTTP（远程/手机直连，无需桥）
+
+shot-service 内置 streamable-HTTP MCP 端点（2026-10-22 起，同进程，无额外服务）：
+
+- 端点：`http://<host>:18800/mcp`（本机 `127.0.0.1:18800/mcp`，跨机用 Tailscale IP）
+- 鉴权：`Authorization: Bearer <token>`，token 在 `%LOCALAPPDATA%\win-desktop-helper\http-token`（兼容 `X-WDH-Token` 头）
+- 工具数：42 个（较 stdio 桥多 `pick_config` `clipboard_get` `pin_image` `ocr_image` `tray_click` 及远程文件/命令全家桶）
+- `screen_capture` 支持 `image=1` 直接返回 PNG 图片 content（手机端/多模态客户端免下载）
+- `read_file`：手机读不到电脑本地路径，直接取文件内容（文本返回 text，图片返回 image content）
+- `list_dir`：列目录内容（子目录/文件+大小+修改时间，默认前 500 项），先看目录再读，不用猜路径
+- `run_cmd`：用户会话隐藏窗口执行命令，回传 stdout/stderr/exit code（cmd/powershell，超时杀进程树，输出截断可调）——远程不再是盲跑
+- `write_file`：写文本（append/create_dirs/encoding，>10MB 拒；覆盖前自动 .bak-<ts> 备份，backup=0 关）
+- `file_op`：copy/move/rename/mkdir/delete（delete 必须 confirm=1，否则 dry-run 报清单；盘根/系统目录拒删；操作记审计）
+- `search_files`：按名通配递归搜 + 可选内容 grep（文件:行号:行内容，截前 100 条），支持 max_depth / newer_than
+- `file_hash`：md5/sha256 流式哈希，写完文件校验一致性
+- `sys_info`：只读快照——nssm 服务清单+状态（注册表+sc）、端口占用（ports 过滤，带 pid+进程名）、磁盘剩余、会话号/权限/uptime
+
+```json
+{ "mcpServers": { "win-desktop-helper": { "url": "http://100.x.x.x:18800/mcp", "headers": { "Authorization": "Bearer <token>" } } } }
+```
 
 **首次操作前必须调用 `get_skill`**（服务端强制，含操作铁律与避坑清单）；踩坑后 `update_skill` 写回共享手册。
 

@@ -251,7 +251,7 @@ const TOOLS = [
   },
   {
     "name": "capture",
-    "description": "截图与图片处理, 产物落盘并返回 PNG 路径。action=shot 截屏(region=all 全屏 / screen=N / x,y,w,h 矩形 / window=标题; axes=1 叠加屏幕坐标网格, AI 定位专用)；longshot 自动滚动拼接长图(需 x,y,w,h, 可 dir/max_screens/timeout_ms)；pin 把图钉到桌面；ocr 对图片跑本地 OCR(path, wait 超时毫秒)。",
+    "description": "截图与图片处理。action=shot 截屏(region=all 全屏 / screen=N / x,y,w,h 矩形 / window=标题; axes=1 叠加屏幕坐标网格)；longshot 自动滚动拼接长图(需 x,y,w,x,h, 可 dir/max_screens/timeout_ms)；pin 把图钉到桌面；ocr 对图片跑本地 OCR(path, wait 超时毫秒)。**shot/longshot 除返回 PNG 路径外, 还会把图片本体一起返回**(image 参数默认 1): 能看图的模型可直接看到屏幕画面, 不用再单独调视觉模型。图片过大(>8MB)时只返回路径。",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -286,6 +286,10 @@ const TOOLS = [
         "axes": {
           "type": "number",
           "description": "1=叠坐标网格(50px 细线/100px 标数)"
+        },
+        "image": {
+          "type": "number",
+          "description": "shot/longshot 是否连图片本体一起返回, 默认 1; 传 0 只给路径"
         },
         "dir": {
           "type": "string",
@@ -1249,7 +1253,7 @@ async function callTool(name, args) {
   const url = `http://${HOST}:${PORT}${u.path}${u.qs.length ? '?' + u.qs.join('&') : ''}`;
   try {
     const r = await httpGet(url, toolTimeout(name, args));
-    return { content: [{ type: 'text', text: JSON.stringify(r) }], isError: !r.ok };
+    return { content: [{ type: 'text', text: JSON.stringify(r) }, ...imageSection(name, args, r)], isError: !r.ok };
   } catch (e) {
     // 失败分三态 (抄 web-access 退出码协议): self_heal=Agent 能自己救 / need_user=得叫人 / dead_end=到此为止
     const msg = String(e.message || e);
@@ -1271,7 +1275,38 @@ async function callTool(name, args) {
   }
 }
 
+// 2026-10-21: 截图连图片本体一起返回(MCP image content)。
+// 起因: 能看图的模型(deepseek-v4.1-flash / qwen3-vl)本来就能读屏, 但只能拿到 PNG 路径,
+// 模型看不见画面, 只能靠 OCR 或猜坐标。带上本体后模型直接看, 不用再多调一次视觉模型。
+// 不认得 image content 的客户端按 MCP 规范会忽略, 不影响原行为; image=0 可关。
+const IMAGE_ACTIONS = { capture: ['shot', 'longshot'] };
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+function imageSection(name, args, r) {
+  const acts = IMAGE_ACTIONS[name];
+  if (!acts) return [];
+  if (args && String(args.image) === '0') return [];
+  if (!r || !r.ok || !r.file) return [];
+  const act = String((args && args.action) || DEFAULT_ACTION[name] || '');
+  if (acts.indexOf(act) < 0) return [];
+  try {
+    const fs = require('fs');
+    const st = fs.statSync(r.file);
+    if (!st.isFile() || st.size === 0) return [];
+    if (st.size > MAX_IMAGE_BYTES) {
+      r.image_note = '图片 ' + st.size + ' 字节, 超过 8MB 限制, 未随结果返回, 只有路径';
+      return [];
+    }
+    const low = r.file.toLowerCase();
+    const mimeType = (low.endsWith('.jpg') || low.endsWith('.jpeg')) ? 'image/jpeg' : 'image/png';
+    return [{ type: 'image', data: fs.readFileSync(r.file).toString('base64'), mimeType }];
+  } catch (e) {
+    r.image_note = '读取图片失败(未随结果返回): ' + ((e && e.message) || e);
+    return [];
+  }
+}
+
 // MCP stdio 主循环
+
 const readline = require('readline');
 const rl = readline.createInterface({ input: process.stdin, terminal: false });
 rl.on('line', async (line) => {

@@ -199,3 +199,32 @@ a) 括号配平 + `new Function(expr)`；b) **作用域断言**：`for (const e 
 用完必须收尾：A 机**关掉监听端口**（裸 HTTP 无鉴权，Tailscale 网内也别留）；本机临时文件只落 `%TEMP%`，不碰仓库/ProgramData。
 
 细节、只读探针清单（`/health` `/monitors` `/shot` `/active`）、与 SSH / mstsc 的分工表 → `patterns/remote-assist.md`。相关 openmem：`b8cf00fb`（UU 排障全案，含本通道专段）、`ce4bb708`（UU 日志清理）。
+
+## 新工具 `read_file`（2026-10-22，手机/远程客户端读文件用）
+- 远程客户端读不到电脑本地路径 → `read_file(path=绝对路径)` 直接取内容。
+- 文本文件返回 text（默认截前 20000 字符，`max_chars` 可调，>20MB 拒绝）；图片（png/jpg/jpeg/gif/webp/bmp，<8MB）直接返回 image content，不用再 `/img/` 托盘下载。
+- 注意：服务重启后 HTTP 模式的 get_skill 闸门会复位，重新读一次手册即可。
+- 姊妹工具 `list_dir(path, limit)`（2026-10-22）：列目录内容（子目录/文件+大小+修改时间，默认前 500 项）。先 list_dir 看有什么，再 read_file 读，不用猜路径。
+
+
+## 远程文件/命令全家桶（2026-10-22，42 工具时代）
+- `run_cmd(command, shell=cmd|powershell, timeout_ms=30000上限300000, max_chars=60000, cwd, encoding=gbk|utf-8)`：隐藏窗口执行，回 stdout/stderr/exit code。超时自动杀进程树（timedOut:true + hint）。输出乱码→encoding=utf-8。
+- `write_file(path, content, append, create_dirs, backup, encoding)`：>10MB 拒；覆盖自动 .bak-<ts>（backup=0 关，覆盖记审计）；父目录不存在报错并提示 create_dirs=1。
+- `file_op(verb, path, dst/name, overwrite, confirm)`：copy/move/rename/mkdir/delete。delete 无 confirm=1=dry-run 报清单；盘根和 C:/Windows 等系统目录拒删；copy/move/rename/delete 全记审计。
+- `search_files(path, pattern, content, max_depth=5, newer_than=yyyy-MM-dd)`：按名递归搜（截200条）+ 可选内容 grep（文件:行号:行，截100条，只扫<2MB）。
+- `read_file` 增强：`offset_line`+`max_lines` 按行翻页（流式，>20MB 文件必用），返回头带"[lines X-Y] (可能还有后续行…)"；`encoding` 支持 gbk。
+- `file_hash(path, algo=md5|sha256)`：流式哈希，写完文件校验一致性用。
+- `sys_info(ports=逗号列表)`：nssm 服务清单+状态 / 端口占用(带 pid+进程名) / 磁盘剩余 / 会话号+权限 / uptime。动手前先看这个。
+
+## 输入链路契约（2026-10-22，Edge 同步排障实战后立规，43 工具时代）
+
+**背景**：当天合成输入（mouse/keyboard）静默失效 1.5 小时，所有 click/type 返回 ok:true 且落点归属校验正确，但屏幕零反应。教训固化成下面的硬契约：
+
+- **`ok:true` 只证明指令发出，不证明屏幕收到**。凡合成输入没有视觉证据，一律不许当成功。
+- `input_probe`：输入链路自检，点任务栏开始按钮→截屏对比判定开始菜单是否弹出（本机 Win11 开始菜单窗口不在 EnumWindows 可见列表，**类名检测不可靠，diff 才是准的**），10 秒内给 verdict=alive/dead。什么时候必须跑：①任何 click/type 返回 effect.warning=input_sent_but_no_effect ②/health 里 effectWarnStreak>0 ③动手前怀疑输入不对劲。verdict=dead 期间：别信任何合成输入的 ok，改 UIA/键盘流逐个验证。
+- **效果校验默认全开**：mouse_click / keyboard_type / keyboard_press / mouse_scroll 返回都带 `effect.changed`（动作后 300ms 屏幕区域对比，变化像素占比）。changed<0.3% → `warning:"input_sent_but_no_effect"`。确定不要校验时才传 check=0（如纯定位型操作）。
+- **mouse_click hold_ms**：默认 30ms 真实按下时长。瞬时点击只触发 hover 不激活（Edge 标签/设置行实遇）→ 加大到 120。
+- **mouse_scroll 自动降级**：滚轮被吞（Edge 设置页 textarea、Electron 应用实测都会）→ 自动补 PageUp/PageDn 并回 `method:"keys_fallback",scrolled:true`；两种都不动 → `scrolled:false` + hint。
+- **window activate 有前台复核**：250ms 后 GetForegroundWindow 复核，不符重试 1 次；仍不符返回 `foreground:false` + warn——看到 activated:true 但 foreground:false 就是假唤回，点它会没反应。
+- **截图带 frame_ts**（文件名时间戳）。窗口截图默认=全屏截+rect 裁剪（当前帧，P0-2 旧帧根治）；pw=1 才走 PrintWindow（拍被遮挡窗口用，但可能旧帧——拿到图先对 frame_ts）。
+- **/health 的 input 块**：probe 结论+时间戳+effectWarnStreak。agent 动手前先看这个。
